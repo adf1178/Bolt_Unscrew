@@ -30,10 +30,10 @@ const EMPTY_MARK_RADIUS := 6.0
 var _selected := false
 var _bolt_lift := 0.0
 var _bolt_lift_target := 0.0
+var _covered_by_board := false
 
 
 func _ready() -> void:
-	input_pickable = true
 	z_index = 10
 	set_process(false)
 	var shape := CircleShape2D.new()
@@ -43,6 +43,7 @@ func _ready() -> void:
 	screw_shape.radius = screw_collision_radius
 	support_collision_shape.shape = screw_shape
 	_sync_support_body_state()
+	_sync_input_state()
 	queue_redraw()
 
 
@@ -53,6 +54,16 @@ func has_bolt() -> bool:
 func set_bolt_present(value: bool) -> void:
 	occupied = value
 	_sync_support_body_state()
+	_sync_input_state()
+	queue_redraw()
+
+
+func set_covered_by_board(value: bool) -> void:
+	if _covered_by_board == value:
+		return
+
+	_covered_by_board = value
+	_sync_input_state()
 	queue_redraw()
 
 
@@ -65,6 +76,10 @@ func _sync_support_body_state() -> void:
 	support_body.collision_layer = SUPPORT_COLLISION_LAYER if has_physical_screw else 0
 	support_body.collision_mask = SUPPORT_COLLISION_MASK if has_physical_screw else 0
 	support_collision_shape.disabled = not has_physical_screw
+
+
+func _sync_input_state() -> void:
+	input_pickable = occupied or not _covered_by_board
 
 
 func set_selected(value: bool) -> void:
@@ -93,6 +108,9 @@ func _input_event(_viewport: Viewport, event: InputEvent, _shape_idx: int) -> vo
 
 
 func _draw() -> void:
+	if _covered_by_board and not occupied:
+		return
+
 	var ring_color := SELECTED_COLOR if _selected else BASE_COLOR
 	draw_circle(Vector2.ZERO + Vector2(0.0, 4.0), radius + 2.0, Color(0.15, 0.10, 0.06, 0.14))
 	draw_arc(Vector2.ZERO, radius, 0.0, TAU, 48, ring_color, 4.0, true)

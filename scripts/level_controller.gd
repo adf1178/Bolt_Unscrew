@@ -6,13 +6,14 @@ const DEFAULT_INSTRUCTION := "先点有螺丝的锚点，再点空位把它挪�
 const ANCHOR_SCENE := preload("res://scenes/anchor_point.tscn")
 const BOARD_SCENE := preload("res://scenes/board_piece.tscn")
 const WOOD_SHORT := preload("res://full_asset/wood_len_1.png")
+const WOOD_COMPACT := preload("res://full_asset/wood_len_2.png")
 const WOOD_MEDIUM := preload("res://full_asset/wood_len_3.png")
 const WOOD_LONG := preload("res://full_asset/wood_len_4.png")
 const WOOD_WIDE := preload("res://full_asset/wood_len_6.png")
 
 # Levels stay in a simple dictionary array so we can grow content without
-# touching the scene hierarchy. Current layouts only rely on mechanics the
-# controller already supports: single-board anchor ownership and blocked parking.
+# touching the scene hierarchy. Layouts can now use blocked parking slots and
+# shared screws that pin more than one board at the same anchor.
 const LEVELS := [
 	{
 		"title": "第一关：入门",
@@ -143,7 +144,7 @@ const LEVELS := [
 		"title": "第四关：三层结构",
 		"instruction": "先拆顶层挡板，再用露出来的停车位拆中层桥板；最后把底部长板的两颗支撑螺丝依次停到最终停车位。",
 		"complete_title": "第四关通关",
-		"complete_subtitle": "这套 MVP 关卡链已经完整打通了。",
+		"complete_subtitle": "最后一关会首次引入一颗螺丝同时固定两块木板。",
 		"anchors": [
 			{
 				"id": "gate_anchor",
@@ -222,6 +223,85 @@ const LEVELS := [
 			},
 		],
 	},
+	{
+		"title": "第五关：共享螺丝",
+		"instruction": "先把上方挡板挪开，露出被盖住的孔位；再处理左右两块木板的单独支撑，最后把中间那颗共享螺丝挪走，让两块木板一起松开。",
+		"complete_title": "第五关通关",
+		"complete_subtitle": "共享螺丝和遮挡孔位这两套规则都已经接进来了。",
+		"anchors": [
+			{
+				"id": "gate_anchor",
+				"position": Vector2(424.0, 226.0),
+				"occupied": true,
+			},
+			{
+				"id": "top_park",
+				"position": Vector2(626.0, 226.0),
+				"occupied": false,
+			},
+			{
+				"id": "final_park",
+				"position": Vector2(844.0, 226.0),
+				"occupied": false,
+			},
+			{
+				"id": "gate_park",
+				"position": Vector2(1000.0, 206.0),
+				"occupied": false,
+			},
+			{
+				"id": "left_anchor",
+				"position": Vector2(336.0, 470.0),
+				"occupied": true,
+			},
+			{
+				"id": "shared_anchor",
+				"position": Vector2(552.0, 470.0),
+				"occupied": true,
+			},
+			{
+				"id": "bottom_anchor",
+				"position": Vector2(710.0, 628.0),
+				"occupied": true,
+			},
+		],
+		"boards": [
+			{
+				"id": "gate_board",
+				"position": Vector2(525.0, 226.0),
+				"texture": WOOD_MEDIUM,
+				"collision_size": Vector2(338.0, 68.0),
+				"hole_offsets": [Vector2(-101.0, 0.0)],
+				"render_order": 4,
+				"linear_damp": 0.25,
+				"angular_damp": 0.9,
+				"attached_anchor": "gate_anchor",
+			},
+			{
+				"id": "left_board",
+				"position": Vector2(444.0, 470.0),
+				"texture": WOOD_MEDIUM,
+				"collision_size": Vector2(338.0, 68.0),
+				"hole_offsets": [Vector2(-108.0, 0.0), Vector2(108.0, 0.0)],
+				"render_order": 1,
+				"linear_damp": 0.22,
+				"angular_damp": 0.42,
+				"attached_anchors": ["left_anchor", "shared_anchor"],
+			},
+			{
+				"id": "right_board",
+				"position": Vector2(631.0, 549.0),
+				"rotation_degrees": 45.0,
+				"texture": WOOD_COMPACT,
+				"collision_size": Vector2(250.0, 68.0),
+				"hole_offsets": [Vector2(-112.0, 0.0), Vector2(112.0, 0.0)],
+				"render_order": 2,
+				"linear_damp": 0.2,
+				"angular_damp": 0.36,
+				"attached_anchors": ["shared_anchor", "bottom_anchor"],
+			},
+		],
+	},
 ]
 
 
@@ -258,6 +338,7 @@ var _current_instruction := DEFAULT_INSTRUCTION
 
 func _ready() -> void:
 	_configure_play_zone()
+	set_physics_process(true)
 	play_zone.input_pickable = false
 	hud.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	level_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -271,6 +352,10 @@ func _ready() -> void:
 
 	_load_level(_current_level_index)
 	queue_redraw()
+
+
+func _physics_process(_delta: float) -> void:
+	_refresh_anchor_cover_state()
 
 
 func _draw() -> void:
@@ -350,6 +435,7 @@ func _load_level(level_index: int) -> void:
 	level_label.text = level_data.get("title", "关卡")
 	_refresh_complete_overlay(level_data)
 	_update_hud()
+	_refresh_anchor_cover_state()
 	_set_instruction(_current_instruction)
 
 
@@ -407,67 +493,144 @@ func _on_anchor_pressed(anchor: AnchorPoint) -> void:
 
 func _move_selected_bolt(target_anchor: AnchorPoint) -> void:
 	var source_anchor := _selected_anchor
-	var source_board: BoardPiece = _anchor_board_links.get(source_anchor)
+	var detached_boards := _detach_anchor(source_anchor)
 	source_anchor.set_bolt_present(false)
 	source_anchor.set_selected(false)
 	target_anchor.set_bolt_present(true)
 	_selected_anchor = null
+	var attached_boards := _attach_all_possible_boards(target_anchor)
+	_refresh_anchor_cover_state()
 
-	if source_board == null:
-		_anchor_board_links.erase(source_anchor)
-		_set_instruction("停车位已经腾出来了，可以继续拆剩下的支撑螺丝。")
+	var partially_supported_boards := 0
+	var released_boards := 0
+	for board_variant in detached_boards:
+		var board := board_variant as BoardPiece
+		if board == null:
+			continue
+		if not is_instance_valid(board) or board.has_exited:
+			continue
+		if _is_board_attached_to_anchor(board, target_anchor):
+			continue
+
+		board.on_detached(Vector2.ZERO, 70.0)
+		if _get_board_support_count(board) > 0:
+			partially_supported_boards += 1
+		else:
+			released_boards += 1
+
+	if released_boards > 0:
+		if released_boards > 1:
+			_set_instruction("共享螺丝被挪开了，多块木板都松开了，等它们掉出区域。")
+		else:
+			_set_instruction("木板松开了，等它掉出区域就能通关。")
 		return
 
-	_detach_anchor(source_anchor)
-	_anchor_board_links.erase(source_anchor)
-	if source_board.has_hole_at(target_anchor.global_position):
-		_attach_board_if_possible(source_board, target_anchor)
-		_set_instruction("螺丝移动成功，这块木板还在被支撑。")
+	if partially_supported_boards > 0:
+		if detached_boards.size() > 1:
+			_set_instruction("这颗共享螺丝同时固定了多块木板，先处理剩下的支撑，再找机会拆共享点。")
+		else:
+			_set_instruction("木板还挂着，先把停车位或腾空的原孔位利用起来，再拆下一颗支撑螺丝。")
 		return
 
-	source_board.on_detached(Vector2.ZERO, 70.0)
-	if _get_board_support_count(source_board) > 0:
-		_set_instruction("木板还挂着，先把停车位或腾空的原孔位利用起来，再拆下一颗支撑螺丝。")
+	if attached_boards.size() > 0:
+		if attached_boards.size() > 1:
+			_set_instruction("螺丝已经穿过重叠孔位，同时固定住了多块木板。")
+		else:
+			_set_instruction("螺丝移动成功，这块木板还在被支撑。")
 		return
 
-	_set_instruction("木板松开了，等它掉出区域就能通关。")
+	_set_instruction("停车位已经腾出来了，可以继续拆剩下的支撑螺丝。")
 
 
-func _attach_board_if_possible(board: BoardPiece, anchor: AnchorPoint) -> void:
+func _attach_board_if_possible(board: BoardPiece, anchor: AnchorPoint) -> bool:
 	if not is_instance_valid(board):
-		return
+		return false
 	if board.has_exited:
-		return
+		return false
+	if not anchor.has_bolt():
+		return false
 	if not board.has_hole_at(anchor.global_position):
-		return
+		return false
+	if _is_board_attached_to_anchor(board, anchor):
+		return false
 
-	var support_joint: PinJoint2D = _anchor_joint_links.get(anchor)
-	if support_joint == null:
-		support_joint = PinJoint2D.new()
-		support_joint.name = "%s_%sJoint" % [board.name, anchor.name]
-		joints_container.add_child(support_joint)
-		_anchor_joint_links[anchor] = support_joint
+	var support_joint := PinJoint2D.new()
+	support_joint.name = "%s_%sJoint" % [board.name, anchor.name]
+	joints_container.add_child(support_joint)
 
 	var support_body := anchor.get_support_body()
 	support_body.global_position = anchor.global_position
 	support_joint.global_position = anchor.global_position
 	support_joint.set_node_a(support_joint.get_path_to(support_body))
 	support_joint.set_node_b(support_joint.get_path_to(board))
-	_anchor_board_links[anchor] = board
+
+	var linked_boards: Array = _anchor_board_links.get(anchor, [])
+	linked_boards.append(board)
+	_anchor_board_links[anchor] = linked_boards
+
+	var linked_joints: Array = _anchor_joint_links.get(anchor, [])
+	linked_joints.append(support_joint)
+	_anchor_joint_links[anchor] = linked_joints
+	return true
 
 
-func _detach_anchor(anchor: AnchorPoint) -> void:
-	var support_joint: PinJoint2D = _anchor_joint_links.get(anchor)
-	if support_joint == null:
+func _attach_all_possible_boards(anchor: AnchorPoint) -> Array:
+	_prune_invalid_boards()
+	var attached_boards: Array = []
+	for board in _boards:
+		if _attach_board_if_possible(board, anchor):
+			attached_boards.append(board)
+	return attached_boards
+
+
+func _detach_anchor(anchor: AnchorPoint) -> Array:
+	var detached_boards := _get_anchor_boards(anchor)
+	for board_variant in detached_boards:
+		var board := board_variant as BoardPiece
+		if board == null:
+			continue
+		_detach_board_from_anchor(anchor, board)
+	return detached_boards
+
+
+func _detach_board_from_anchor(anchor: AnchorPoint, board: BoardPiece) -> void:
+	var linked_boards: Array = _anchor_board_links.get(anchor, [])
+	var board_index := linked_boards.find(board)
+	if board_index == -1:
 		return
 
-	support_joint.set_node_a(NodePath(""))
-	support_joint.set_node_b(NodePath(""))
-	_anchor_joint_links.erase(anchor)
-	support_joint.queue_free()
+	var linked_joints: Array = _anchor_joint_links.get(anchor, [])
+	var support_joint: PinJoint2D = null
+	if board_index < linked_joints.size():
+		support_joint = linked_joints[board_index]
+		linked_joints.remove_at(board_index)
+
+	linked_boards.remove_at(board_index)
+	if is_instance_valid(support_joint):
+		support_joint.set_node_a(NodePath(""))
+		support_joint.set_node_b(NodePath(""))
+		support_joint.queue_free()
+
+	if linked_boards.is_empty():
+		_anchor_board_links.erase(anchor)
+		_anchor_joint_links.erase(anchor)
+		return
+
+	_anchor_board_links[anchor] = linked_boards
+	_anchor_joint_links[anchor] = linked_joints
+
+
+func _get_anchor_boards(anchor: AnchorPoint) -> Array:
+	var linked_boards: Array = _anchor_board_links.get(anchor, [])
+	return linked_boards.duplicate()
+
+
+func _is_board_attached_to_anchor(board: BoardPiece, anchor: AnchorPoint) -> bool:
+	return _get_anchor_boards(anchor).has(board)
 
 
 func _is_anchor_blocked(anchor: AnchorPoint) -> bool:
+	_prune_invalid_boards()
 	for board in _boards:
 		if not is_instance_valid(board):
 			continue
@@ -487,8 +650,11 @@ func _on_play_zone_body_exited(body: Node2D) -> void:
 
 	board.mark_exited()
 	_detach_all_board_anchors(board, true)
+	_boards.erase(board)
+	_board_by_id.erase(board.name)
 	_boards_exited += 1
 	_update_hud()
+	_refresh_anchor_cover_state()
 
 	if _boards_exited >= _boards_total:
 		_level_complete = true
@@ -515,24 +681,47 @@ func _set_instruction(text: String) -> void:
 	instruction_label.text = text
 
 
+func _prune_invalid_boards() -> void:
+	var valid_boards: Array[BoardPiece] = []
+	for board_variant in _boards:
+		if not is_instance_valid(board_variant):
+			continue
+		var board := board_variant as BoardPiece
+		if board == null:
+			continue
+		valid_boards.append(board)
+	_boards = valid_boards
+
+
+func _refresh_anchor_cover_state() -> void:
+	_prune_invalid_boards()
+	for anchor in _anchors:
+		if not is_instance_valid(anchor):
+			continue
+		anchor.set_covered_by_board(_is_anchor_blocked(anchor))
+
+
 func _detach_all_board_anchors(board: BoardPiece, clear_bolts := false) -> void:
 	var anchors_to_clear: Array[AnchorPoint] = []
-	for anchor in _anchor_board_links.keys():
-		if _anchor_board_links[anchor] == board:
+	for anchor_variant in _anchor_board_links.keys():
+		var anchor := anchor_variant as AnchorPoint
+		if anchor == null:
+			continue
+		if _is_board_attached_to_anchor(board, anchor):
 			anchors_to_clear.append(anchor)
 
 	for anchor in anchors_to_clear:
-		_detach_anchor(anchor)
-		_anchor_board_links.erase(anchor)
-		if clear_bolts:
+		_detach_board_from_anchor(anchor, board)
+		if clear_bolts and _get_anchor_boards(anchor).is_empty():
 			anchor.set_bolt_present(false)
 
 
 func _get_board_support_count(board: BoardPiece) -> int:
 	var support_count := 0
-	for linked_board in _anchor_board_links.values():
-		if linked_board == board:
-			support_count += 1
+	for linked_boards in _anchor_board_links.values():
+		for linked_board_variant in linked_boards:
+			if linked_board_variant == board:
+				support_count += 1
 	return support_count
 
 
