@@ -12,10 +12,13 @@ const SUPPORT_COLLISION_LAYER := 2
 const SUPPORT_COLLISION_MASK := 1
 const BOLT_UP_TEXTURE := preload("res://full_asset/luosi_up.png")
 const BOLT_IN_HOLE_TEXTURE := preload("res://full_asset/luosi_in_hole.png")
+const BOLT_HEAD_WIDTH := 86.0
+const BOLT_UP_HEAD_CENTER_RATIO := 0.34
+const EMPTY_MARK_RADIUS := 6.0
 
 
 @export var occupied := false
-@export var radius := 24.0
+@export var radius := 44.0
 @export var screw_collision_radius := 13.0
 
 
@@ -91,22 +94,37 @@ func _input_event(_viewport: Viewport, event: InputEvent, _shape_idx: int) -> vo
 
 func _draw() -> void:
 	var ring_color := SELECTED_COLOR if _selected else BASE_COLOR
-	draw_circle(Vector2.ZERO + Vector2(0.0, 3.0), radius + 1.5, Color(0.15, 0.10, 0.06, 0.14))
+	draw_circle(Vector2.ZERO + Vector2(0.0, 4.0), radius + 2.0, Color(0.15, 0.10, 0.06, 0.14))
 	draw_arc(Vector2.ZERO, radius, 0.0, TAU, 48, ring_color, 4.0, true)
-	draw_circle(Vector2.ZERO, radius - 8.0, EMPTY_CENTER_COLOR)
+	draw_circle(Vector2.ZERO, radius - 11.0, EMPTY_CENTER_COLOR)
 
 	if not occupied:
-		draw_circle(Vector2.ZERO, 5.0, Color(1.0, 1.0, 1.0, 0.14))
+		draw_circle(Vector2.ZERO, EMPTY_MARK_RADIUS, Color(1.0, 1.0, 1.0, 0.14))
 		return
 
-	var texture := BOLT_UP_TEXTURE if _selected else BOLT_IN_HOLE_TEXTURE
-	var texture_size := Vector2(40.0, 52.0) if _selected else Vector2(36.0, 36.0)
-	var texture_origin := Vector2(-texture_size.x * 0.5, -texture_size.y * 0.5 + _bolt_lift)
 	if _selected:
-		texture_origin.y -= 7.0
-		draw_circle(Vector2(0.0, 4.0), 11.0, Color(0.0, 0.0, 0.0, 0.16))
-
-	draw_texture_rect(texture, Rect2(texture_origin, texture_size), false)
-
-	if _selected:
+		var selected_center := Vector2(0.0, _bolt_lift - 4.0)
+		draw_circle(selected_center + Vector2(0.0, 9.0), 28.0, Color(0.0, 0.0, 0.0, 0.14))
+		_draw_texture_centered_by_width(BOLT_UP_TEXTURE, BOLT_HEAD_WIDTH, selected_center, BOLT_UP_HEAD_CENTER_RATIO)
 		draw_arc(Vector2.ZERO, radius + 7.0, 0.0, TAU, 48, Color(1.0, 0.94, 0.72, 0.92), 2.0, true)
+		return
+
+	var resting_center := Vector2(0.0, -1.0)
+	draw_circle(resting_center + Vector2(0.0, 5.0), 27.0, Color(0.0, 0.0, 0.0, 0.12))
+	_draw_texture_centered_by_width(BOLT_IN_HOLE_TEXTURE, BOLT_HEAD_WIDTH, resting_center)
+
+
+func _draw_texture_centered_by_width(
+	texture: Texture2D,
+	target_width: float,
+	center_position: Vector2,
+	center_ratio_y := 0.5
+) -> void:
+	var texture_size := texture.get_size()
+	if is_zero_approx(texture_size.x):
+		return
+
+	var scale := target_width / texture_size.x
+	var draw_size := texture_size * scale
+	var origin := center_position - Vector2(draw_size.x * 0.5, draw_size.y * center_ratio_y)
+	draw_texture_rect(texture, Rect2(origin, draw_size), false)
