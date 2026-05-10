@@ -53,6 +53,16 @@
 2. 在 Godot 项目管理器中导入本项目的 [`project.godot`](/Users/macbook/Desktop/projects/bolt/project.godot)。
 3. 打开项目后按 `F5` 运行，即可进入主场景 [`scenes/main.tscn`](/Users/macbook/Desktop/projects/bolt/scenes/main.tscn)。
 
+## Web 导出
+
+运行 [`tools/export_web.sh`](/Users/macbook/Desktop/projects/bolt/tools/export_web.sh) 会生成 Web 版本到 [`exports/web/index.html`](/Users/macbook/Desktop/projects/bolt/exports/web/index.html)。导出目录需要通过 HTTP server 访问，例如：
+
+```bash
+python3 -m http.server 8010 --directory exports/web
+```
+
+Web 运行时会暴露 `window.BoltGame`，用于训练/测试脚本读取关卡、进度、锚点、木板状态并触发动作。完整流程见 [`docs/web-build-play-inspect.md`](/Users/macbook/Desktop/projects/bolt/docs/web-build-play-inspect.md)。
+
 ## 关键脚本
 
 - [`scripts/level_controller.gd`](/Users/macbook/Desktop/projects/bolt/scripts/level_controller.gd)：关卡加载、锚点交互、支撑连接、出界统计、HUD 与关卡切换。
@@ -67,3 +77,5 @@
 - [`docs/unscrew-bolts-godot-specs.md`](/Users/macbook/Desktop/projects/bolt/docs/unscrew-bolts-godot-specs.md)：当前 Godot 版本的完整玩法与关卡规格。
 - [`docs/unscrew-bolts-godot-mvp-specs.md`](/Users/macbook/Desktop/projects/bolt/docs/unscrew-bolts-godot-mvp-specs.md)：当前可玩版本的 MVP 范围、回归检查和更新约束。
 - [`docs/unscrew-bolts-godot-v0.1-todo.md`](/Users/macbook/Desktop/projects/bolt/docs/unscrew-bolts-godot-v0.1-todo.md)：最初单关卡原型的里程碑记录，以及后续文档维护建议。
+- [`docs/web-build-play-inspect.md`](/Users/macbook/Desktop/projects/bolt/docs/web-build-play-inspect.md)：Web 导出、启动、游玩和状态桥接检查流程。
+- [`docs/web-runtime-hooks.md`](/Users/macbook/Desktop/projects/bolt/docs/web-runtime-hooks.md)：Web 导出后的 `window.BoltGame` runtime API。

@@ -17,6 +17,7 @@ const PLAY_ZONE_RECT := Rect2(20.0, 120.0, 500.0, 700.0)
 const DEFAULT_INSTRUCTION := "先点有螺丝的锚点，再点空位把它挪走。"
 const ANCHOR_SCENE := preload("res://scenes/anchor_point.tscn")
 const BOARD_SCENE := preload("res://scenes/board_piece.tscn")
+const UI_FONT: FontFile = preload("res://fonts/NotoSansCJKsc-Regular.otf")
 
 const WOOD_TEXTURES := {
 	1: preload("res://full_asset/wood_len_1.png"),
@@ -452,6 +453,8 @@ var _boards_exited := 0
 var _level_complete := false
 var _current_level_index := 0
 var _current_instruction := DEFAULT_INSTRUCTION
+var _web_runtime_api_installed := false
+var _web_runtime_callbacks: Array = []
 
 
 func _ready() -> void:
@@ -463,13 +466,16 @@ func _ready() -> void:
 	level_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	boards_out_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	instruction_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_apply_ui_font(hud)
 
 	restart_button.pressed.connect(_restart_level)
 	complete_restart_button.pressed.connect(_restart_level)
 	complete_next_button.pressed.connect(_go_to_next_level)
 	play_zone.body_exited.connect(_on_play_zone_body_exited)
 
+	_install_web_runtime_api()
 	_load_level(_current_level_index)
+	_emit_web_runtime_event("ready")
 	queue_redraw()
 
 
@@ -516,6 +522,15 @@ func _configure_play_zone() -> void:
 	shape.size = PLAY_ZONE_RECT.size
 	play_zone.position = PLAY_ZONE_RECT.position + (PLAY_ZONE_RECT.size * 0.5)
 	play_zone_shape.shape = shape
+
+
+func _apply_ui_font(root: Control) -> void:
+	root.add_theme_font_override("font", UI_FONT)
+	for child in root.get_children():
+		var child_control := child as Control
+		if child_control == null:
+			continue
+		_apply_ui_font(child_control)
 
 
 func _get_texture_for_index(idx: int) -> Texture2D:
@@ -579,6 +594,7 @@ func _load_level(level_index: int) -> void:
 	_update_hud()
 	_refresh_anchor_cover_state()
 	_set_instruction(_current_instruction)
+	_emit_web_runtime_event("level_loaded")
 
 
 func _clear_level_nodes() -> void:
@@ -645,6 +661,8 @@ func _on_anchor_pressed(anchor: AnchorPoint) -> void:
 
 func _move_selected_bolt(target_anchor: AnchorPoint) -> void:
 	var source_anchor := _selected_anchor
+	var source_anchor_id := source_anchor.name
+	var target_anchor_id := target_anchor.name
 	var detached_boards := _detach_anchor(source_anchor)
 	source_anchor.set_bolt_present(false)
 	source_anchor.set_selected(false)
@@ -669,11 +687,21 @@ func _move_selected_bolt(target_anchor: AnchorPoint) -> void:
 		else:
 			released_boards += 1
 
+	var move_event_extra := {
+		"source_anchor_id": source_anchor_id,
+		"target_anchor_id": target_anchor_id,
+		"detached_board_count": detached_boards.size(),
+		"attached_board_count": attached_boards.size(),
+		"released_board_count": released_boards,
+		"partially_supported_board_count": partially_supported_boards,
+	}
+
 	if released_boards > 0:
 		if released_boards > 1:
 			_set_instruction("共享螺丝被挪开了，多块木条都松开了！")
 		else:
 			_set_instruction("木条松开了，等它掉出区域。")
+		_emit_web_runtime_event("bolt_moved", move_event_extra)
 		return
 
 	if partially_supported_boards > 0:
@@ -681,6 +709,7 @@ func _move_selected_bolt(target_anchor: AnchorPoint) -> void:
 			_set_instruction("共享螺丝同时固定多块木条，先处理剩下的支撑。")
 		else:
 			_set_instruction("木条还挂着，继续拆下一颗支撑螺丝。")
+		_emit_web_runtime_event("bolt_moved", move_event_extra)
 		return
 
 	if attached_boards.size() > 0:
@@ -688,9 +717,11 @@ func _move_selected_bolt(target_anchor: AnchorPoint) -> void:
 			_set_instruction("螺丝穿过了重叠孔位，同时固定了多块木条。")
 		else:
 			_set_instruction("螺丝移动成功。")
+		_emit_web_runtime_event("bolt_moved", move_event_extra)
 		return
 
 	_set_instruction("停车位腾出来了，继续拆剩下的螺丝。")
+	_emit_web_runtime_event("bolt_moved", move_event_extra)
 
 
 func _attach_board_if_possible(board: BoardPiece, anchor: AnchorPoint) -> bool:
@@ -814,8 +845,10 @@ func _on_play_zone_body_exited(body: Node2D) -> void:
 		_level_complete = true
 		complete_overlay.visible = true
 		_set_instruction("所有木条都已离场！")
+		_emit_web_runtime_event("level_complete", {"board_id": board.name})
 	else:
 		_set_instruction("有木条离场了，继续清空剩下的。")
+		_emit_web_runtime_event("board_exited", {"board_id": board.name})
 
 	board.queue_free()
 
@@ -888,3 +921,263 @@ func _go_to_next_level() -> void:
 	if _current_level_index >= LEVELS.size() - 1:
 		return
 	_load_level(_current_level_index + 1)
+
+
+func _get_level_progress() -> float:
+	if _boards_total <= 0:
+		return 1.0
+	return clampf(float(_boards_exited) / float(_boards_total), 0.0, 1.0)
+
+
+func _anchor_to_runtime_state(anchor: AnchorPoint) -> Dictionary:
+	return {
+		"id": anchor.name,
+		"x": anchor.position.x,
+		"y": anchor.position.y,
+		"has_bolt": anchor.has_bolt(),
+		"blocked": _is_anchor_blocked(anchor),
+	}
+
+
+func _board_to_runtime_state(board: BoardPiece) -> Dictionary:
+	var attached_anchor_ids := []
+	for anchor_variant in _anchor_board_links.keys():
+		var anchor := anchor_variant as AnchorPoint
+		if anchor == null:
+			continue
+		if _is_board_attached_to_anchor(board, anchor):
+			attached_anchor_ids.append(anchor.name)
+
+	return {
+		"id": board.name,
+		"x": board.position.x,
+		"y": board.position.y,
+		"rotation": board.rotation,
+		"support_count": _get_board_support_count(board),
+		"attached_anchor_ids": attached_anchor_ids,
+		"has_exited": board.has_exited,
+	}
+
+
+func _get_runtime_state() -> Dictionary:
+	_prune_invalid_boards()
+	_refresh_anchor_cover_state()
+
+	var anchors_state := []
+	for anchor in _anchors:
+		if not is_instance_valid(anchor):
+			continue
+		anchors_state.append(_anchor_to_runtime_state(anchor))
+
+	var boards_state := []
+	for board in _boards:
+		if not is_instance_valid(board):
+			continue
+		boards_state.append(_board_to_runtime_state(board))
+
+	return {
+		"schema_version": 1,
+		"level_index": _current_level_index,
+		"level_number": _current_level_index + 1,
+		"level_count": LEVELS.size(),
+		"level_title": level_label.text,
+		"level_complete": _level_complete,
+		"progress": _get_level_progress(),
+		"boards_exited": _boards_exited,
+		"boards_total": _boards_total,
+		"boards_remaining": max(_boards_total - _boards_exited, 0),
+		"instruction": instruction_label.text,
+		"selected_anchor_id": _selected_anchor.name if _selected_anchor != null and is_instance_valid(_selected_anchor) else "",
+		"anchors": anchors_state,
+		"boards": boards_state,
+	}
+
+
+func _install_web_runtime_api() -> void:
+	if _web_runtime_api_installed:
+		return
+	if not OS.has_feature("web"):
+		return
+
+	var window: JavaScriptObject = JavaScriptBridge.get_interface("window")
+	if window == null:
+		return
+
+	var api: JavaScriptObject = JavaScriptBridge.create_object("Object")
+	var restart_callback: JavaScriptObject = JavaScriptBridge.create_callback(_web_restart_level)
+	var go_to_level_callback: JavaScriptObject = JavaScriptBridge.create_callback(_web_go_to_level)
+	var move_bolt_callback: JavaScriptObject = JavaScriptBridge.create_callback(_web_move_bolt)
+
+	api["ready"] = false
+	api["schemaVersion"] = 1
+	api["lastState"] = null
+	api["lastActionResult"] = null
+	api["_restart"] = restart_callback
+	api["_goToLevel"] = go_to_level_callback
+	api["_moveBolt"] = move_bolt_callback
+	window["BoltGame"] = api
+
+	# Keep callback references alive for the page lifetime.
+	_web_runtime_callbacks = [
+		restart_callback,
+		go_to_level_callback,
+		move_bolt_callback,
+	]
+
+	JavaScriptBridge.eval("""
+		(() => {
+			const api = window.BoltGame;
+			const godotRestart = api._restart;
+			const godotGoToLevel = api._goToLevel;
+			const godotMoveBolt = api._moveBolt;
+			api.ready = true;
+			api.getState = () => api.lastState == null ? null : JSON.parse(JSON.stringify(api.lastState));
+			api.getStateJSON = () => JSON.stringify(api.getState());
+			api.getProgress = () => api.getState().progress;
+			api.getLevelNumber = () => api.getState().level_number;
+			api.restart = () => {
+				api.lastActionResult = null;
+				godotRestart();
+				return api.lastActionResult;
+			};
+			api.goToLevel = (levelNumber) => {
+				api.lastActionResult = null;
+				godotGoToLevel(levelNumber);
+				return api.lastActionResult;
+			};
+			api.moveBolt = (sourceAnchorId, targetAnchorId) => {
+				api.lastActionResult = null;
+				godotMoveBolt(sourceAnchorId, targetAnchorId);
+				return api.lastActionResult;
+			};
+			api.onEvent = (listener) => {
+				window.addEventListener("bolt-game-event", (event) => listener(event.detail));
+			};
+			api.postStateToBridge = (reason = "manual") => {
+				const state = api.getState();
+				if (state == null) {
+					return false;
+				}
+				fetch("http://127.0.0.1:8011/state", {
+					method: "POST",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify({
+						source: "BoltGame",
+						reason,
+						href: window.location.href,
+						title: document.title,
+						timestamp: Date.now(),
+						state,
+					}),
+				}).catch(() => {});
+				return true;
+			};
+			const params = new URLSearchParams(window.location.search);
+			const rawBridgeInterval = Number(params.get("bridgeInterval") ?? "1000");
+			const bridgeInterval = Number.isFinite(rawBridgeInterval)
+				? Math.max(50, Math.min(rawBridgeInterval, 60000))
+				: 1000;
+			api.bridgeIntervalMs = bridgeInterval;
+			api.bridgeTimer = bridgeInterval > 0
+				? setInterval(() => api.postStateToBridge("snapshot"), bridgeInterval)
+				: null;
+			window.addEventListener("bolt-game-event", (event) => {
+				api.postStateToBridge(event.detail?.type || "event");
+			});
+		})();
+	""", true)
+	_web_runtime_api_installed = true
+
+
+func _emit_web_runtime_event(event_type: String, extra := {}) -> void:
+	if not _web_runtime_api_installed:
+		return
+
+	var detail := {
+		"type": event_type,
+		"state": _get_runtime_state(),
+		"extra": extra,
+	}
+	JavaScriptBridge.eval(
+		"""
+		(() => {
+			const detail = %s;
+			if (window.BoltGame) {
+				window.BoltGame.lastState = detail.state;
+			}
+			window.dispatchEvent(new CustomEvent('bolt-game-event', { detail }));
+		})();
+		""" % JSON.stringify(detail),
+		true
+	)
+
+
+func _set_web_action_result(action: String, ok: bool, reason := "") -> void:
+	if not _web_runtime_api_installed:
+		return
+
+	var result := {
+		"action": action,
+		"ok": ok,
+		"reason": reason,
+		"state": _get_runtime_state(),
+	}
+	JavaScriptBridge.eval(
+		"if (window.BoltGame) { window.BoltGame.lastActionResult = %s; }" % JSON.stringify(result),
+		true
+	)
+
+
+func _web_restart_level(_args: Array) -> bool:
+	_restart_level()
+	_set_web_action_result("restart", true)
+	return true
+
+
+func _web_go_to_level(args: Array) -> bool:
+	if args.is_empty():
+		_set_web_action_result("goToLevel", false, "missing_level_number")
+		return false
+
+	var level_number := int(args[0])
+	var level_index := level_number - 1
+	if level_index < 0 or level_index >= LEVELS.size():
+		_set_web_action_result("goToLevel", false, "level_out_of_range")
+		return false
+
+	_load_level(level_index)
+	_set_web_action_result("goToLevel", true)
+	return true
+
+
+func _web_move_bolt(args: Array) -> bool:
+	if args.size() < 2:
+		_set_web_action_result("moveBolt", false, "missing_anchor_ids")
+		return false
+	if _level_complete:
+		_set_web_action_result("moveBolt", false, "level_complete")
+		return false
+
+	var source_anchor_id := str(args[0])
+	var target_anchor_id := str(args[1])
+	var source_anchor := _anchor_by_id.get(source_anchor_id) as AnchorPoint
+	var target_anchor := _anchor_by_id.get(target_anchor_id) as AnchorPoint
+	if source_anchor == null or target_anchor == null:
+		_set_web_action_result("moveBolt", false, "anchor_not_found")
+		return false
+	if not source_anchor.has_bolt():
+		_set_web_action_result("moveBolt", false, "source_has_no_bolt")
+		return false
+	if target_anchor.has_bolt():
+		_set_web_action_result("moveBolt", false, "target_already_has_bolt")
+		return false
+	if _is_anchor_blocked(target_anchor):
+		_set_web_action_result("moveBolt", false, "target_blocked")
+		return false
+
+	_clear_selection()
+	_selected_anchor = source_anchor
+	source_anchor.set_selected(true)
+	_move_selected_bolt(target_anchor)
+	_set_web_action_result("moveBolt", true)
+	return true
