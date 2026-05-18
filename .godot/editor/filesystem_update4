@@ -1,0 +1,4 @@
+res://scripts/anchor_point.gd
+res://scripts/level_controller.gd
+res://scripts/board_data.gd
+res://scripts/board_piece.gd

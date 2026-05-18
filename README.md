@@ -1,8 +1,71 @@
-# Unscrew Bolts (Cocos Creator)
+# 工地我最牛 (Cocos Creator)
 
-这是把原 Godot 版本（`../bolt`）移植到 Cocos Creator 3.8.8 的实现，使用 TypeScript + 内建 Box2D 2D 物理系统。当前仓库已经完整实现了原项目的 8 个关卡和核心玩法。
+工地题材的休闲小游戏合集，基于 Cocos Creator 3.8.8 + TypeScript。当前包含两个子游戏：
+
+| 入口 | 玩法 | 实现 |
+| --- | --- | --- |
+| 螺丝专家 | 移螺丝、拆木条的 Box2D 物理解谜（原 Godot 移植版） | `assets/scripts/game/LevelController.ts` |
+| 卡车出库 | 棋盘式对角通行消除小游戏 | `assets/scripts/game/TruckGameController.ts` |
+
+启动后先看到主菜单（`HomePage`），点击对应游戏卡片进入；游戏内右下/顶部都有「主菜单」按钮可返回。
+
+## 关键脚本
+
+| 文件 | 作用 |
+| --- | --- |
+| [`assets/scripts/game/GameMain.ts`](assets/scripts/game/GameMain.ts) | 启动 bootstrap，路由主菜单与各子游戏 |
+| [`assets/scripts/game/HomePage.ts`](assets/scripts/game/HomePage.ts) | 《工地我最牛》主菜单，配置游戏入口列表 |
+| [`assets/scripts/game/LevelController.ts`](assets/scripts/game/LevelController.ts) | 螺丝专家关卡控制（原游戏） |
+| [`assets/scripts/game/TruckGameController.ts`](assets/scripts/game/TruckGameController.ts) | 卡车出库关卡控制 |
+| [`assets/scripts/data/LevelData.ts`](assets/scripts/data/LevelData.ts) | 螺丝专家关卡元数据结构 |
+| [`assets/scripts/data/LevelDefinitions.ts`](assets/scripts/data/LevelDefinitions.ts) | 螺丝专家 8 关数据 |
+| [`assets/scripts/data/TruckLevelData.ts`](assets/scripts/data/TruckLevelData.ts) | 卡车出库统一元数据结构 |
+| [`assets/scripts/data/TruckLevelDefinitions.ts`](assets/scripts/data/TruckLevelDefinitions.ts) | 卡车出库关卡数据 |
+
+## 卡车出库玩法说明
+
+1. 卡车在 `cols × rows` 的网格上摆放，每辆卡车占 **2 个相邻单元**（沿其朝向）：
+   - **UP / DOWN** 朝向 → 竖直 1×2 占位（车长在 Y 轴）
+   - **LEFT / RIGHT** 朝向 → 水平 2×1 占位（车长在 X 轴）
+2. 点击卡车 ⇒ 沿朝向方向扫描到边界，若途中仍有未消除的卡车则被阻挡（卡车会左右抖动以示反馈），否则播放飞出 + 缩小动画并消除。
+3. 顶部进度条显示已消除 / 总数比例（圆角条 + 礼物盒尾标），与参考 UI 一致；全部消除即通关。
+4. 闲置 5 秒后系统会自动找一辆当前可消除的卡车做高亮（黄色描边圆 + 呼吸缩放）作为提示。
+5. 底部三个道具按钮（Remove / Shuffle / Flip）使用对应素材作为视觉占位，点击会显示「暂未开放」提示。
+
+### 关卡元数据结构
+
+底层数据：`TruckLevelData`（连续坐标）。
+
+```ts
+interface TruckLevelData {
+    title: string;
+    instruction?: string;
+    fieldWidth: number;
+    fieldHeight: number;
+    truckLength?: number;   // 车长（沿朝向） = 2 * cellSize
+    truckWidth?: number;    // 车宽 ≈ 0.85 * cellSize
+    trucks: { id; x; y; color; direction }[];
+}
+```
+
+写关卡时直接用 `gridLevel(...)` 工具按网格描述（每辆车给 `(col, row, color, direction)`），它会自动编译成 `TruckLevelData`。
+
+### 关卡自动生成（保证可解）
+
+`generateSolvableLevel(title, instruction, cols, rows, cellSize, count, seed)` 用**反向构造法**生成可解关卡：
+
+- 倒着放车：每次放进去的车都是「未来最先消除的」那辆
+- 放置约束：新车朝向方向到边界的整条路径上不能有任何已放置车（保证它一开始就能畅通开走）
+- 由于已放置车都将「在新车之后」才消除，新车占用的 2 单元落在它们路径上没问题（新车先离场）
+- 候选采样按「路径长度越短权重越大」加权，让早放置车（最后消除）尽量靠边界，留更多空间给后续放置
+
+5 个关卡分别生成 10 / 20 / 30 / 40 / 50 辆车（第 x 关 = 10x 辆），网格大小递增，使用确定性随机种子。
+
+## 螺丝专家原说明（保留）
 
 玩法和 Godot 版本一致：
+
+
 
 1. 点击有螺丝的锚点选中它
 2. 再点一个空位把螺丝转移过去
