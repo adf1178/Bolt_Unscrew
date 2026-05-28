@@ -3,5 +3,8 @@
   "uuid": "7fa1e576-d37e-4261-b93d-2a8135afb9b9",
   "creator": {
     "version": "3.8.8"
+  },
+  "devDependencies": {
+    "playwright": "^1.60.0"
   }
 }

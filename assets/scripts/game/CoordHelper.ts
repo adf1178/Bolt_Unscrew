@@ -25,3 +25,13 @@ export function g2cv2(gx: number, gy: number): Vec2 {
 export function g2cAngle(godotDeg: number): number {
     return -godotDeg;
 }
+
+/** Convert Cocos world position back to design (Godot-style) coordinates. */
+export function c2g(cocosX: number, cocosY: number): { x: number; y: number } {
+    return { x: cocosX + HALF_W, y: HALF_H - cocosY };
+}
+
+/** Cocos angle (CCW degrees) back to Godot angle (CW degrees) */
+export function c2gAngle(cocosDeg: number): number {
+    return -cocosDeg;
+}

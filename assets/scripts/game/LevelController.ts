@@ -32,7 +32,8 @@ import {
 import { buildLevels } from '../data/LevelDefinitions';
 import { AnchorPoint } from './AnchorPoint';
 import { BoardPiece } from './BoardPiece';
-import { g2c, g2cAngle } from './CoordHelper';
+import { g2c, g2cAngle, c2g, c2gAngle } from './CoordHelper';
+import { GameInspector, InspectorProvider, PhysicsStats } from './GameInspector';
 
 const { ccclass } = _decorator;
 
@@ -111,6 +112,7 @@ export class LevelController extends Component {
 
         this.levels = buildLevels();
         this._validateLevels();
+        GameInspector.instance.register('bolt', this._inspectorProvider);
     }
 
     start() {
@@ -118,6 +120,10 @@ export class LevelController extends Component {
         this._loadTextures(() => {
             this._loadLevel(0);
         });
+    }
+
+    onDestroy() {
+        GameInspector.instance.unregister('bolt');
     }
 
     update(_dt: number) {
@@ -891,4 +897,72 @@ export class LevelController extends Component {
             this._loadLevel(this._currentIndex + 1);
         }
     }
+
+    // ──────────────────────────────────────────────────────────────────────
+    // GameInspector hook — read-only state for GUI-agent monitoring/reward.
+    // ──────────────────────────────────────────────────────────────────────
+    private _inspectorProvider: InspectorProvider = {
+        snapshot: () => {
+            const anchors = this._anchors.map(a => {
+                const wp = a.node.worldPosition;
+                const { x, y } = c2g(wp.x, wp.y);
+                return {
+                    id: a.anchorId,
+                    x, y,
+                    hasBolt: a.hasBolt(),
+                };
+            });
+            const boards = this._boards.map(b => {
+                const wp = b.node.worldPosition;
+                const { x, y } = c2g(wp.x, wp.y);
+                return {
+                    id: b.boardId,
+                    x, y,
+                    angleDeg: c2gAngle(b.node.eulerAngles.z),
+                    holes: b.holeOffsets.length,
+                    exited: !b.isValid,
+                };
+            });
+            return {
+                level: this._currentIndex,
+                levelTitle: this.levels[this._currentIndex]?.title ?? '',
+                complete: this._levelComplete,
+                boardsTotal: this._boardsTotal,
+                boardsExited: this._boardsExited,
+                selectedAnchorId: this._selectedAnchor?.anchorId ?? null,
+                anchors,
+                boards,
+            };
+        },
+
+        outcomeHash: () => {
+            // Outcome-affecting fields only: level index, completion, exit count,
+            // per-anchor bolt occupancy, per-board liveness. Position drift from
+            // a perpetually-swinging board does NOT enter the hash, so the
+            // inspector reports outcome_stable in bounded time.
+            const parts: string[] = [
+                String(this._currentIndex),
+                this._levelComplete ? '1' : '0',
+                String(this._boardsExited),
+            ];
+            for (const a of this._anchors) parts.push(a.anchorId, a.hasBolt() ? '1' : '0');
+            for (const b of this._boards) parts.push(b.boardId, b.isValid ? '1' : '0');
+            return parts.join(',');
+        },
+
+        physicsStats: (): PhysicsStats => {
+            let maxV = 0;
+            let moving = 0;
+            for (const b of this._boards) {
+                if (!b.isValid) continue;
+                const rb = b.rigidBody;
+                if (!rb) continue;
+                const v = rb.linearVelocity;
+                const lin = Math.hypot(v.x, v.y);
+                if (lin > maxV) maxV = lin;
+                if (lin > 1.0 || Math.abs(rb.angularVelocity) > 0.05) moving++;
+            }
+            return { quiet: moving === 0, maxLinearVelocity: maxV, movingBodies: moving };
+        },
+    };
 }

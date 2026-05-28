@@ -21,6 +21,7 @@ import { LevelController } from './LevelController';
 import { TruckGameController } from './TruckGameController';
 import { HomePage } from './HomePage';
 import { VIEWPORT_WIDTH, VIEWPORT_HEIGHT } from '../data/LevelData';
+import { GameInspector } from './GameInspector';
 
 const { ccclass } = _decorator;
 
@@ -41,6 +42,7 @@ export class GameMain extends Component {
     private _viewRoot: Node | null = null;
 
     start() {
+        GameInspector.instance.install();
         this._showHome();
     }
 
@@ -96,6 +98,7 @@ export class GameMain extends Component {
         home.onSelectGame = (id) => this._onSelectGame(id);
         this._viewRoot = view;
         this._currentView = 'home';
+        GameInspector.instance.setView('home');
     }
 
     private _onSelectGame(id: string) {
@@ -118,6 +121,7 @@ export class GameMain extends Component {
         void ctrl;
         this._viewRoot = view;
         this._currentView = 'bolt';
+        GameInspector.instance.setView('bolt');
     }
 
     private _showTruckGame() {
@@ -131,6 +135,7 @@ export class GameMain extends Component {
         ctrl.onRequestExit = () => this._showHome();
         this._viewRoot = view;
         this._currentView = 'truck';
+        GameInspector.instance.setView('truck');
     }
 
     /** 在 BoltGame 视图右下角加一个 “主菜单” 按钮（不修改 LevelController） */

@@ -115,10 +115,108 @@ interface TruckLevelData {
 
 - 渲染：Godot 用着色器在木条上挖洞；Cocos 这版用 Graphics 在木条上绘深色环模拟孔
 - 输入：Godot 的 `Area2D + body_exited` 用 Cocos `Node.EventType.TOUCH_END + 每帧轮询出界`
-- Web runtime API（`window.BoltGame`）尚未移植
+- Web 状态查询：Godot 版用游戏内置 HTTP server；Cocos 版纯 JS，通过 `window.__game.getState()` 暴露（见下）
+
+## GUI Agent 状态查询 API
+
+为支持 GUI agent 的训练 / 评测，游戏在浏览器全局上暴露一个只读 inspector：`window.__game`。
+
+> 这个通道是给训练 harness（监控、reward 计算）用的，**不是给 agent 输入用的**。Agent 仍然只看截图。
+
+### 在浏览器里直接试
+
+在 Cocos Creator 编辑器点 **Preview**，浏览器打开后按 F12 → Console：
+
+```js
+__game.getState()
+// {
+//   step: 0, view: 'home',
+//   outcome_stable: true, outcome_stable_frames: 12,
+//   physics_quiet: true, max_linear_velocity: 0, moving_bodies: 0,
+//   viewport: { width: 540, height: 960 }
+// }
+```
+
+进入螺丝专家后再敲一次，会多出 `bolt: { level, complete, boardsTotal, boardsExited, selectedAnchorId, anchors[], boards[] }`；卡车小游戏类似多出 `truck: {...}`。
+
+### 通过 Playwright 在终端拿状态
+
+仓库自带 `tools/inspect.mjs`，是个最小 Playwright 探针，开浏览器 → 等 `__game` 注入 → 持续打印状态变化。
+
+一次性安装（项目根目录）：
+
+```bash
+npm i -D playwright
+npx playwright install chromium
+```
+
+用法：
+
+```bash
+# 接 Cocos Preview（默认）
+node tools/inspect.mjs
+
+# 接已 build 的产物（用 python3 -m http.server 等 serve 起来）
+node tools/inspect.mjs http://localhost:8000
+
+# 跨机
+node tools/inspect.mjs http://10.0.0.42:8000
+```
+
+可选环境变量：
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `HEADLESS` | `0` | 设 `1` 无 UI 跑 |
+| `WATCH` | `1` | 设 `0` 打一次就退出（CI 友好） |
+| `POLL_MS` | `250` | 轮询间隔毫秒 |
+
+跑起来后默认是 headed 模式：弹出真实浏览器，你在窗口里点游戏，终端会按 state 签名变化打出 `step / view / bolt.boardsExited / truck.trucksRemoved` 等关键字段。Ctrl-C 退出。
+
+### 给 agent harness 用的 API 形态
+
+实际的训练 driver 通常长这样：
+
+```js
+const before = await page.evaluate(() => window.__game.getState());
+
+// agent 决策得出屏幕坐标
+await page.mouse.click(sx, sy);
+
+// 等动作的因果效应稳定（最多 3s）
+await page.evaluate(() => window.__game.waitForStable(6, 3000));
+
+const after = await page.evaluate(() => window.__game.getState());
+
+// step reward
+const dExited = (after.bolt?.boardsExited ?? 0) - (before.bolt?.boardsExited ?? 0);
+const done    = after.bolt?.complete === true;
+```
+
+`waitForStable(minFrames=6, timeoutMs=3000)` 内部按 `outcome_stable_frames` 判稳——只要影响 reward 的字段（`boardsExited / hasBolt / removed` 等）连续不变就算稳，与是否还有木条在永恒摇晃**无关**。超时也会返回，调用方拿 `{ ok, snapshot }`，自己决定是否丢这步。
+
+### 设计坐标 ↔ canvas 像素
+
+`snapshot.bolt.anchors[].{x,y}` 等位置用的是**540×960 设计坐标**（左上原点，Y 向下，与关卡数据一致）。Playwright 截图是 canvas 元素的像素坐标，换算：
+
+```js
+const box = await page.locator('canvas').boundingBox();
+const px  = box.x + (designX / 540) * box.width;
+const py  = box.y + (designY / 960) * box.height;
+```
+
+`ResolutionPolicy.SHOW_ALL` 的等比缩放产生的黑边在 canvas 元素外部，所以 `boundingBox()` 本身就是带缩放但**不含 letterbox** 的实际渲染区域。
+
+### inspector 实现
+
+| 文件 | 作用 |
+| --- | --- |
+| [`assets/scripts/game/GameInspector.ts`](assets/scripts/game/GameInspector.ts) | Singleton + provider 注册表，每帧维护 `outcome_stable_frames` 与 `physics_quiet` 统计；暴露到 `globalThis.__game` |
+| `assets/scripts/game/LevelController.ts` (尾部) | `bolt` provider：anchors / boards / 出界数等 |
+| `assets/scripts/game/TruckGameController.ts` (尾部) | `truck` provider：trucks / removed 计数等 |
+| [`tools/inspect.mjs`](tools/inspect.mjs) | Playwright 探针（运行在仓库外也行，跟 build 产物无关） |
 
 ## 当前未做
 
-- Web runtime API（自动化测试桥接）
 - 道具、倒计时、商店等扩展功能
 - 编辑器 UI 字体替换（仍用系统字体）

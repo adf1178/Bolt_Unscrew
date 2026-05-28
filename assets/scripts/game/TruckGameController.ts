@@ -31,6 +31,7 @@ import {
     TRUCK_IDLE_HINT_SECONDS,
 } from '../data/TruckLevelData';
 import { buildTruckLevels } from '../data/TruckLevelDefinitions';
+import { GameInspector, InspectorProvider, PhysicsStats } from './GameInspector';
 
 const { ccclass } = _decorator;
 
@@ -134,6 +135,7 @@ export class TruckGameController extends Component {
 
     onLoad() {
         this._levels = buildTruckLevels();
+        GameInspector.instance.register('truck', this._inspectorProvider);
     }
 
     start() {
@@ -155,6 +157,7 @@ export class TruckGameController extends Component {
 
     onDestroy() {
         this._stopHint();
+        GameInspector.instance.unregister('truck');
     }
 
     // ──────────────────────────────────────────────────────────────────────
@@ -842,4 +845,49 @@ export class TruckGameController extends Component {
 
         return n.addComponent(Button);
     }
+
+    // ──────────────────────────────────────────────────────────────────────
+    // GameInspector hook — read-only state for GUI-agent monitoring/reward.
+    // ──────────────────────────────────────────────────────────────────────
+    private _inspectorProvider: InspectorProvider = {
+        snapshot: () => {
+            const trucks = this._trucks.map(t => ({
+                id: t.spawn.id,
+                x: t.spawn.x,
+                y: t.spawn.y,
+                color: t.spawn.color,
+                direction: t.spawn.direction,
+                removed: t.removed,
+                moving: t.moving,
+            }));
+            const trucksRemoved = trucks.reduce((n, t) => n + (t.removed ? 1 : 0), 0);
+            return {
+                level: this._currentIndex,
+                levelTitle: this._level?.title ?? '',
+                complete: this._trucks.length > 0 && this._isLevelComplete(),
+                trucksTotal: this._trucks.length,
+                trucksRemoved,
+                trucks,
+            };
+        },
+
+        outcomeHash: () => {
+            // Truck game has no perpetual motion, so we can include `moving` in
+            // the hash: stable_frames only accumulates after the exit tween
+            // finishes and `removed` flips. Avoids reading reward mid-animation.
+            const parts: string[] = [
+                String(this._currentIndex),
+                this._trucks.length > 0 && this._isLevelComplete() ? '1' : '0',
+            ];
+            for (const t of this._trucks) {
+                parts.push(t.spawn.id, t.removed ? '1' : '0', t.moving ? '1' : '0');
+            }
+            return parts.join(',');
+        },
+
+        physicsStats: (): PhysicsStats => {
+            const moving = this._trucks.reduce((n, t) => n + (!t.removed && t.moving ? 1 : 0), 0);
+            return { quiet: moving === 0, maxLinearVelocity: 0, movingBodies: moving };
+        },
+    };
 }
