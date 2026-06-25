@@ -9,6 +9,21 @@ export interface AnchorData {
 }
 
 /**
+ * Optional circular wooden piece behind an anchor. It behaves like a board:
+ * it has a dynamic body, a center hole, screw attachments, collision, and can
+ * fall out after its screw is moved.
+ */
+export interface AnchorPadData {
+    id: string;
+    x: number;
+    y: number;
+    radius: number;
+    holeOffsets?: { x: number; y: number }[];
+    renderOrder: number;
+    attachedAnchors: string[];
+}
+
+/**
  * 木条数据定义
  */
 export interface BoardData {
@@ -35,6 +50,7 @@ export interface LevelData {
     completeTitle: string;
     completeSubtitle: string;
     anchors: AnchorData[];
+    anchorPads?: AnchorPadData[];
     boards: BoardData[];
 }
 

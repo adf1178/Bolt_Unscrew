@@ -22,11 +22,12 @@ import { TruckGameController } from './TruckGameController';
 import { HomePage } from './HomePage';
 import { VIEWPORT_WIDTH, VIEWPORT_HEIGHT } from '../data/LevelData';
 import { GameInspector } from './GameInspector';
+import { BoltDifficulty } from '../data/LevelDefinitions';
 
 const { ccclass } = _decorator;
 
 /** 当前展示的子游戏 / 主菜单 */
-type View = 'home' | 'bolt' | 'truck';
+type View = 'home' | 'difficulty' | 'bolt' | 'truck';
 
 /**
  * 入口组件：负责挂载主菜单与各子游戏控制器，并在它们之间路由。
@@ -102,11 +103,25 @@ export class GameMain extends Component {
     }
 
     private _onSelectGame(id: string) {
-        if (id === 'bolt') this._showBoltGame();
+        if (id === 'bolt') this._showBoltDifficultySelect();
         else if (id === 'truck') this._showTruckGame();
     }
 
-    private _showBoltGame() {
+    private _showBoltDifficultySelect() {
+        this._disposeCurrentView();
+        const view = new Node('BoltDifficultyView');
+        view.layer = this.node.layer;
+        view.parent = this.node;
+        view.addComponent(UITransform).setContentSize(VIEWPORT_WIDTH, VIEWPORT_HEIGHT);
+        view.setPosition(0, 0, 0);
+
+        this._buildBoltDifficultyView(view);
+        this._viewRoot = view;
+        this._currentView = 'difficulty';
+        GameInspector.instance.setView('difficulty');
+    }
+
+    private _showBoltGame(difficulty: BoltDifficulty) {
         this._disposeCurrentView();
         const view = new Node('BoltGameView');
         view.layer = this.node.layer;
@@ -114,6 +129,7 @@ export class GameMain extends Component {
         view.addComponent(UITransform).setContentSize(VIEWPORT_WIDTH, VIEWPORT_HEIGHT);
         view.setPosition(0, 0, 0);
         const ctrl = view.addComponent(LevelController);
+        ctrl.setDifficulty(difficulty);
         // LevelController 自带 “重开” 按钮但没有 “返回主菜单”，
         // 我们额外塞一个返回按钮节点放在 view 顶层，避免修改 LevelController 本身。
         this._addBackToMenuButton(view);
@@ -122,6 +138,180 @@ export class GameMain extends Component {
         this._viewRoot = view;
         this._currentView = 'bolt';
         GameInspector.instance.setView('bolt');
+    }
+
+    private _buildBoltDifficultyView(root: Node) {
+        const bg = new Node('Bg');
+        bg.layer = root.layer;
+        bg.parent = root;
+        bg.addComponent(UITransform).setContentSize(VIEWPORT_WIDTH, VIEWPORT_HEIGHT);
+        const bgGfx = bg.addComponent(Graphics);
+        bgGfx.fillColor = new Color(252, 220, 150, 255);
+        bgGfx.rect(-VIEWPORT_WIDTH / 2, -VIEWPORT_HEIGHT / 2, VIEWPORT_WIDTH, VIEWPORT_HEIGHT);
+        bgGfx.fill();
+        bgGfx.fillColor = new Color(115, 71, 36, 255);
+        bgGfx.rect(-VIEWPORT_WIDTH / 2, VIEWPORT_HEIGHT / 2 - 210, VIEWPORT_WIDTH, 210);
+        bgGfx.fill();
+
+        const titleNode = new Node('Title');
+        titleNode.layer = root.layer;
+        titleNode.parent = root;
+        titleNode.addComponent(UITransform).setContentSize(VIEWPORT_WIDTH, 70);
+        titleNode.setPosition(0, VIEWPORT_HEIGHT / 2 - 105, 0);
+        const title = titleNode.addComponent(Label);
+        title.fontSize = 44;
+        title.lineHeight = 52;
+        title.string = '选择难度';
+        title.color = new Color(255, 240, 200, 255);
+        title.horizontalAlign = Label.HorizontalAlign.CENTER;
+        title.verticalAlign = Label.VerticalAlign.CENTER;
+        title.isBold = true;
+
+        const subNode = new Node('Subtitle');
+        subNode.layer = root.layer;
+        subNode.parent = root;
+        subNode.addComponent(UITransform).setContentSize(VIEWPORT_WIDTH, 32);
+        subNode.setPosition(0, VIEWPORT_HEIGHT / 2 - 160, 0);
+        const sub = subNode.addComponent(Label);
+        sub.fontSize = 20;
+        sub.lineHeight = 24;
+        sub.string = '螺丝专家';
+        sub.color = new Color(255, 240, 200, 220);
+        sub.horizontalAlign = Label.HorizontalAlign.CENTER;
+        sub.verticalAlign = Label.VerticalAlign.CENTER;
+
+        this._buildDifficultyCard(
+            root,
+            '简单',
+            '原始入门关卡 · 保留第 1–8 关',
+            new Color(105, 166, 96, 255),
+            115,
+            () => this._showBoltGame('easy')
+        );
+        this._buildDifficultyCard(
+            root,
+            '困难',
+            '高阶结构关卡 · 更复杂的木条机关',
+            new Color(196, 88, 68, 255),
+            -35,
+            () => this._showBoltGame('hard')
+        );
+
+        const back = this._buildSmallButton(root, '返回', -VIEWPORT_WIDTH / 2 + 75, -VIEWPORT_HEIGHT / 2 + 52, 110, 42);
+        back.on(Button.EventType.CLICK, () => this._showHome(), this);
+    }
+
+    private _buildDifficultyCard(
+        parent: Node,
+        titleText: string,
+        descText: string,
+        accent: Color,
+        y: number,
+        onClick: () => void
+    ) {
+        const w = VIEWPORT_WIDTH - 80;
+        const h = 118;
+        const n = new Node(`Difficulty_${titleText}`);
+        n.layer = parent.layer;
+        n.parent = parent;
+        n.setPosition(0, y, 0);
+        n.addComponent(UITransform).setContentSize(w, h);
+
+        const g = n.addComponent(Graphics);
+        g.fillColor = new Color(255, 248, 230, 255);
+        g.roundRect(-w / 2, -h / 2, w, h, 18);
+        g.fill();
+        g.lineWidth = 3;
+        g.strokeColor = new Color(115, 71, 36, 255);
+        g.roundRect(-w / 2, -h / 2, w, h, 18);
+        g.stroke();
+        g.fillColor = accent;
+        g.roundRect(-w / 2 + 14, -h / 2 + 14, 16, h - 28, 7);
+        g.fill();
+
+        const titleNode = new Node('Name');
+        titleNode.layer = n.layer;
+        titleNode.parent = n;
+        titleNode.addComponent(UITransform).setContentSize(w - 110, 42);
+        titleNode.setPosition(28, 20, 0);
+        const title = titleNode.addComponent(Label);
+        title.fontSize = 32;
+        title.lineHeight = 38;
+        title.string = titleText;
+        title.color = new Color(70, 40, 16, 255);
+        title.horizontalAlign = Label.HorizontalAlign.LEFT;
+        title.verticalAlign = Label.VerticalAlign.CENTER;
+        title.isBold = true;
+
+        const descNode = new Node('Desc');
+        descNode.layer = n.layer;
+        descNode.parent = n;
+        descNode.addComponent(UITransform).setContentSize(w - 110, 30);
+        descNode.setPosition(28, -24, 0);
+        const desc = descNode.addComponent(Label);
+        desc.fontSize = 18;
+        desc.lineHeight = 22;
+        desc.string = descText;
+        desc.color = new Color(120, 90, 60, 255);
+        desc.horizontalAlign = Label.HorizontalAlign.LEFT;
+        desc.verticalAlign = Label.VerticalAlign.CENTER;
+
+        const badge = new Node('Badge');
+        badge.layer = n.layer;
+        badge.parent = n;
+        badge.addComponent(UITransform).setContentSize(78, 40);
+        badge.setPosition(w / 2 - 60, 0, 0);
+        const badgeGfx = badge.addComponent(Graphics);
+        badgeGfx.fillColor = accent;
+        badgeGfx.roundRect(-39, -20, 78, 40, 10);
+        badgeGfx.fill();
+        const badgeLblNode = new Node('BadgeLbl');
+        badgeLblNode.layer = n.layer;
+        badgeLblNode.parent = badge;
+        badgeLblNode.addComponent(UITransform).setContentSize(78, 40);
+        const badgeLbl = badgeLblNode.addComponent(Label);
+        badgeLbl.fontSize = 20;
+        badgeLbl.lineHeight = 24;
+        badgeLbl.string = '进入 ▶';
+        badgeLbl.color = new Color(255, 255, 255, 255);
+        badgeLbl.horizontalAlign = Label.HorizontalAlign.CENTER;
+        badgeLbl.verticalAlign = Label.VerticalAlign.CENTER;
+
+        n.addComponent(Button);
+        n.on(Button.EventType.CLICK, () => {
+            this._stripInputs(parent);
+            if (parent && parent.isValid) parent.active = false;
+            this.scheduleOnce(onClick, 0);
+        }, this);
+    }
+
+    private _buildSmallButton(parent: Node, text: string, x: number, y: number, w: number, h: number): Node {
+        const n = new Node(`${text}Btn`);
+        n.layer = parent.layer;
+        n.parent = parent;
+        n.addComponent(UITransform).setContentSize(w, h);
+        n.setPosition(x, y, 0);
+        const g = n.addComponent(Graphics);
+        g.fillColor = new Color(196, 142, 73, 255);
+        g.roundRect(-w / 2, -h / 2, w, h, 8);
+        g.fill();
+        g.lineWidth = 2;
+        g.strokeColor = new Color(115, 71, 36, 255);
+        g.roundRect(-w / 2, -h / 2, w, h, 8);
+        g.stroke();
+        const lblNode = new Node('Lbl');
+        lblNode.layer = n.layer;
+        lblNode.parent = n;
+        lblNode.addComponent(UITransform).setContentSize(w, h);
+        const lbl = lblNode.addComponent(Label);
+        lbl.fontSize = 18;
+        lbl.lineHeight = 22;
+        lbl.string = text;
+        lbl.color = new Color(40, 22, 10, 255);
+        lbl.horizontalAlign = Label.HorizontalAlign.CENTER;
+        lbl.verticalAlign = Label.VerticalAlign.CENTER;
+        n.addComponent(Button);
+        return n;
     }
 
     private _showTruckGame() {

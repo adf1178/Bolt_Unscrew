@@ -107,7 +107,6 @@ export class AnchorPoint extends Component {
     }
 
     private _onTouchEnd(_event: EventTouch) {
-        if (this._coveredByBoard && !this.occupied) return;
         if (this.onAnchorPressed) {
             this.onAnchorPressed(this);
         }
