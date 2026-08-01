@@ -12,12 +12,15 @@ import {
     Button,
     RigidBody2D,
     ERigidBody2DType,
+    Collider2D,
     BoxCollider2D,
     CircleCollider2D,
+    PolygonCollider2D,
+    Contact2DType,
+    IPhysics2DContact,
     HingeJoint2D,
     PhysicsSystem2D,
     resources,
-    Size,
     input,
     Input,
     EventKeyboard,
@@ -37,6 +40,7 @@ import {
 import { BoltDifficulty, buildLevelsForDifficulty } from '../data/LevelDefinitions';
 import { AnchorPoint } from './AnchorPoint';
 import { BoardPiece } from './BoardPiece';
+import type { BoardVisualMaterial } from './BoardPiece';
 import { g2c, g2cAngle, c2g, c2gAngle } from './CoordHelper';
 import { GameInspector, InspectorProvider, PhysicsStats } from './GameInspector';
 
@@ -47,67 +51,120 @@ const ANCHOR_MIN_DIST = 70.0;
 
 // Collision groups (categoryBits in Box2D). DEFAULT (1) is reserved by Cocos.
 // Boards in these reference levels are visually layered and often overlap at
-// start. Hard board-board contacts make dense levels explode apart, especially
-// level 6. Treat boards as layered wood pieces that physically interact with
-// screw pegs/supports only; release motion is then governed by gravity, joints
-// being removed, and peg contacts instead of unstable inter-board impulses.
+// start. Hard board-board contacts make dense levels explode apart. Ordinary
+// pinned/released groups therefore remain mutually non-colliding. A separate
+// group is armed only for a fully released, stable horizontal strip approaching
+// another stable horizontal strip; PRE_SOLVE rejects every cross/side contact.
 const GROUP_BOARD_PINNED = 1 << 1;    // 2
 const GROUP_SUPPORT = 1 << 2;         // 4
 const GROUP_BOARD_RELEASED = 1 << 3;  // 8
-const SUPPORT_COLLISION_RADIUS = BOLT_RADIUS - 4;
-// Empty-hole insertion should follow what the player can see. Full screw radius
-// was too strict, but the previous 2px probe was too loose and allowed clearly
-// covered holes. Use a middle visual probe: tiny edge grazes pass, visible wood
-// overlap blocks. Hole centers still need to be visually aligned, not merely
-// nearby.
-const ANCHOR_INSERT_BLOCK_RADIUS = 12;
-const ANCHOR_INSERT_HOLE_TOLERANCE = BOLT_RADIUS + 8;
-// Circular pads use a true CircleCollider2D for physics, but their rendered
-// disk edge/wood grain makes near-edge empty holes look open sooner than the
-// physical circle says. Use a smaller visual hit-test only for insertion.
-const CIRCLE_PAD_INSERT_BLOCK_RADIUS = 8;
-const CIRCLE_PAD_INSERT_SOLID_INSET = 36;
-const CIRCLE_PAD_INSERT_HOLE_TOLERANCE = BOLT_RADIUS + 10;
+const GROUP_BOARD_FREE_SURFACE = 1 << 4; // 16
+// Hard 8 uses a separate group for fully released pieces so they remain
+// isolated from the level's deliberately overlapping wood layers. It must
+// still collide with every occupied screw: both strips and circular pads are
+// physical bodies and may never pass through a support peg.
+const GROUP_LEVEL8_FULLY_RELEASED = 1 << 5; // 32
+// Keep every hole-related footprint on the same small size reduction while
+// leaving the 44px screw head itself unchanged. This keeps the painted socket,
+// physical support peg, obstruction samples, and visible-hole classifier in
+// sync instead of shrinking only one representation.
+const HOLE_RADIUS_REDUCTION = 2;
+const SUPPORT_COLLISION_RADIUS = BOLT_RADIUS - 4 - HOLE_RADIUS_REDUCTION;
+const VISUAL_HOLE_OUTER_RADIUS = BOLT_RADIUS + 0.25 - HOLE_RADIUS_REDUCTION;
+const VISUAL_HOLE_INNER_RADIUS = BOLT_RADIUS - 3 - HOLE_RADIUS_REDUCTION;
+// Empty-hole insertion follows the visible black socket. Reliably visible wood
+// on that face blocks the screw; the former weighted tolerance allowed almost a
+// third of a socket to be covered while still accepting insertion. Board/pad
+// hole overlays paint the same outer rim as the background sockets, so
+// classify that full painted radius as a hole rather than as solid wood.
+const ANCHOR_INSERT_SOCKET_RADIUS = BOLT_RADIUS - 0.25 - HOLE_RADIUS_REDUCTION;
+const ANCHOR_INSERT_VISUAL_HOLE_RADIUS = VISUAL_HOLE_OUTER_RADIUS;
+// Ignore at most four isolated samples on the 32-point outer contour. They
+// represent a sub-pixel/anti-aliased rim graze (about 1-2% of the socket face),
+// not visible wood over the usable hole. Any solid sample deeper than the rim,
+// or five outer samples forming a visible crescent, still blocks insertion.
+const ANCHOR_INSERT_OUTER_SOLID_BLOCK_COUNT = 5;
+const ANCHOR_ATTACH_HOLE_TOLERANCE = 2.5;
+const WOOD_INSERT_SOLID_INSET = 0;
+// Circular pads must block insertion by their full visible disk. A previous
+// inset hit-test made the disk look like it was covering a base hole while the
+// logic still allowed a screw to be inserted, which then pushed the disk away.
+// Use the full rendered radius: sockets under the disk body must stay blocked.
+const CIRCLE_PAD_INSERT_SOLID_INSET = 0;
+const SUPPORT_ACTIVATION_OVERLAP_RADIUS = SUPPORT_COLLISION_RADIUS + 3;
+const SUPPORT_INSERT_ACTIVATION_DELAY = 0.18;
+const ANCHOR_COVER_REFRESH_INTERVAL = 0.08;
+const INSERTION_SETTLE_MAX_LINEAR_SPEED = 1.0;
+const INSERTION_SETTLE_MAX_ANGULAR_SPEED = 0.05;
+const INSERTION_SETTLE_REQUIRED_TIME = 0.22;
 
-// Wood sprites have rounded ends, but a full rectangular collider creates
-// sharp-corner contacts against screw pegs. Those contacts are the main source
-// of "卡住/不丝滑". Use a slightly inset capsule approximation instead.
-const WOOD_COLLISION_SKIN = 6;
+// The wood textures are rounded rectangles, not capsules. Use one inset convex
+// octagon per board: it follows the visible corners closely, avoids the sharp
+// BoxCollider corners, and (unlike the former box + two overlapping circles)
+// does not count overlapping fixture area multiple times in body mass/inertia.
+const WOOD_COLLISION_SKIN = 2;
+const WOOD_CORNER_RADIUS = 11;
 const WOOD_FRICTION = 0.12;
 const WOOD_RESTITUTION = 0.02;
 const WOOD_DENSITY = 0.9;
-
-const RELEASE_FREE_GRACE = 0.55;
-const RELEASE_STALL_TIME = 0.42;
-const RELEASE_STALL_LINEAR_SPEED = 18;
-const RELEASE_STALL_ANGULAR_SPEED = 0.24;
-const RELEASE_MAX_LINEAR_SPEED = 520;
-const RELEASE_MAX_ANGULAR_SPEED = 8;
-const PARTIAL_MAX_LINEAR_SPEED = 85;
-const PARTIAL_MAX_ANGULAR_SPEED = 1.8;
-const HORIZONTAL_STALL_ANGLE_DEG = 8;
-const HORIZONTAL_STALL_SIDE_IMPULSE = 0.04;
-const HORIZONTAL_STALL_DOWN_IMPULSE = 0.018;
-const HORIZONTAL_STALL_MAX_SIDE_SPEED = 18;
-const HORIZONTAL_SLIDE_ASSIST_DELAY = 0.55;
-const HORIZONTAL_SLIDE_TARGET_SPEED = 2.2;
-const HORIZONTAL_SLIDE_MAX_SPEED = 8;
-const HORIZONTAL_SLIDE_IMPULSE = 0.0025;
-const HORIZONTAL_SLIDE_MIN_DOWN_SPEED = 0.25;
-const VERTICAL_FALL_ANGLE_DEG = 8;
-const VERTICAL_PIVOT_SIDE_IMPULSE = 0.08;
-const VERTICAL_PIVOT_ANGULAR_IMPULSE = 0.032;
+// A fully released, nearly horizontal strip can land flat across screw pegs or
+// a stable horizontal wood surface. Default mixed friction may consume a small
+// tangential velocity in the first solve and make the strip look glued in
+// place. For that one post-fall state, use a lower native contact friction and
+// temporarily prevent sleep; authored damping still dissipates the inertia.
+const FREE_HORIZONTAL_SLIDE_ANGLE_DEG = 8;
+const FREE_HORIZONTAL_SLIDE_MIN_RELEASE_AGE = 0.12;
+const FREE_HORIZONTAL_SLIDE_MAJOR_FALL_DISTANCE = 24;
+const FREE_HORIZONTAL_SLIDE_MAJOR_FALL_SPEED = 1.0;
+const FREE_HORIZONTAL_SLIDE_MAX_ANGULAR_SPEED = 0.18;
+const FREE_HORIZONTAL_SLIDE_MAX_VERTICAL_SPEED = 1.5;
+const FREE_HORIZONTAL_SLIDE_MIN_START_SPEED = 0.08;
+const FREE_HORIZONTAL_SLIDE_STOP_SPEED = 0.06;
+const FREE_HORIZONTAL_SLIDE_STOP_QUIET_TIME = 0.18;
+const FREE_HORIZONTAL_SLIDE_MIN_CONTACT_NORMAL_Y = 0.65;
+const FREE_HORIZONTAL_SLIDE_CONTACT_FRICTION = 0.01;
+const FREE_HORIZONTAL_SURFACE_SCAN_DISTANCE = 90;
+const FREE_HORIZONTAL_SURFACE_MIN_X_OVERLAP = 12;
+const FREE_HORIZONTAL_SURFACE_MAX_PENETRATION = 2;
+const FREE_HORIZONTAL_SURFACE_MAX_SUPPORT_SPEED = 1.0;
+const VERTICAL_ANCHORED_PIVOT_ANGLE_DEG = 16;
 const VERTICAL_ANCHORED_PIVOT_ANGULAR_IMPULSE = 0.0035;
-const VERTICAL_RELEASE_ASSIST_DELAY = 0.32;
-const VERTICAL_MIN_TOPPLE_SPEED = 0.34;
+const VERTICAL_ANCHORED_PIVOT_MIN_START_SPEED = 0.04;
+const VERTICAL_ANCHORED_OUTWARD_BIAS_X = 30;
+const VERTICAL_ANCHORED_LEAN_DEADBAND = 18;
+// Board graphics leave about 36px from an end screw hole to the rounded end.
+// Treat that as "top-end fixed" so removing the lower screw does not wrongly
+// classify a hanging plank as a lower-pivot plank and make it wobble/fall.
+const VERTICAL_ANCHORED_TOP_FREE_GAP = 48;
 const EXIT_MARGIN_X = 180;
 const EXIT_MARGIN_Y = 260;
 const EXIT_BOUNDS_EXTRA_RADIUS = 20;
 const TEMP_JUMP_LEVEL_4_TITLE = '困难第4关：密集竖栅';
 const TEMP_JUMP_LEVEL_5_TITLE = '困难第5关：吊架圆盘';
 const TEMP_JUMP_LEVEL_6_TITLE = '困难第6关：斜拉木桥';
+const TEMP_JUMP_LEVEL_7_TITLE = '困难第7关：双圆盘交叉栅栏';
+const TEMP_JUMP_LEVEL_8_TITLE = '困难第8关：双V交叉木架';
 
-type ValidationPieceShape = 'capsule' | 'circle';
+type ValidationPieceShape = 'roundedRect' | 'circle';
+type AnchorInsertionSampleBand = 'center' | 'inner' | 'middle' | 'outer';
+
+interface AnchorInsertionSample {
+    x: number;
+    y: number;
+    weight: number;
+    band: AnchorInsertionSampleBand;
+}
+
+interface ReleasedHorizontalSlideState {
+    age: number;
+    releaseY: number;
+    sawMajorFall: boolean;
+    gliding: boolean;
+    completed: boolean;
+    quietAge: number;
+    surfaceCollisionsEnabled: boolean;
+    glidingOnBoardSurface: boolean;
+}
 
 interface ValidationPieceSpec {
     id: string;
@@ -151,9 +208,10 @@ export class LevelController extends Component {
     /** anchor -> list of hinge joint components currently pinning boards. */
     private _anchorJointLinks: Map<AnchorPoint, HingeJoint2D[]> = new Map();
     private _selectedAnchor: AnchorPoint | null = null;
-    private _releasedAges: Map<BoardPiece, number> = new Map();
-    private _releasedStallAges: Map<BoardPiece, number> = new Map();
-    private _releasedNudgeSigns: Map<BoardPiece, number> = new Map();
+    private _pendingSupportActivations: Map<AnchorPoint, number> = new Map();
+    private _releasedHorizontalSlides: Map<BoardPiece, ReleasedHorizontalSlideState> = new Map();
+    private _anchorCoverRefreshTimer: number = 0;
+    private _insertionQuietAge: number = INSERTION_SETTLE_REQUIRED_TIME;
 
     /** Container nodes inside GameRoot. */
     private _root: Node | null = null;       // GameRoot (top-left origin)
@@ -177,16 +235,29 @@ export class LevelController extends Component {
 
     onLoad() {
         // Gravity is needed for boards to fall once detached.
-        PhysicsSystem2D.instance.gravity = new Vec2(0, -640);
-        PhysicsSystem2D.instance.enable = true;
+        const physics = PhysicsSystem2D.instance;
+        physics.gravity = new Vec2(0, -640);
+        physics.fixedTimeStep = 1 / 60;
+        physics.maxSubSteps = 3;
+        physics.velocityIterations = 10;
+        physics.positionIterations = 10;
+        physics.enable = true;
 
-        // Boards collide with screw supports only. Board-board contacts are
-        // intentionally disabled because the authored puzzle uses visual
-        // overlap/layers; enabling hard contacts creates non-physical explosions.
+        // General board-board contacts stay disabled because authored layers
+        // overlap. Only GROUP_BOARD_FREE_SURFACE can meet another board, and
+        // its PRE_SOLVE filter accepts a stable top-on-bottom landing only.
         const matrix = PhysicsSystem2D.instance.collisionMatrix as any;
-        matrix[GROUP_BOARD_PINNED] = GROUP_SUPPORT;
-        matrix[GROUP_BOARD_RELEASED] = GROUP_SUPPORT;
-        matrix[GROUP_SUPPORT] = GROUP_BOARD_PINNED | GROUP_BOARD_RELEASED;
+        matrix[GROUP_BOARD_PINNED] = GROUP_SUPPORT | GROUP_BOARD_FREE_SURFACE;
+        matrix[GROUP_BOARD_RELEASED] = GROUP_SUPPORT | GROUP_BOARD_FREE_SURFACE;
+        matrix[GROUP_BOARD_FREE_SURFACE] = GROUP_SUPPORT
+            | GROUP_BOARD_PINNED
+            | GROUP_BOARD_RELEASED
+            | GROUP_BOARD_FREE_SURFACE;
+        matrix[GROUP_LEVEL8_FULLY_RELEASED] = GROUP_SUPPORT;
+        matrix[GROUP_SUPPORT] = GROUP_BOARD_PINNED
+            | GROUP_BOARD_RELEASED
+            | GROUP_BOARD_FREE_SURFACE
+            | GROUP_LEVEL8_FULLY_RELEASED;
 
         this._applyDifficulty(this.levelDifficulty);
         input.on(Input.EventType.KEY_DOWN, this._onKeyDown, this);
@@ -220,10 +291,20 @@ export class LevelController extends Component {
         this._validateLevels();
     }
 
+    private _isLevel8ReferenceStyle(): boolean {
+        return this.levels[this._currentIndex]?.title === TEMP_JUMP_LEVEL_8_TITLE;
+    }
+
     update(_dt: number) {
         if (!this._root) return;
-        this._assistReleasedPieces(_dt);
-        this._refreshAnchorCoverState();
+        this._resolvePendingSupportActivations(_dt);
+        this._updateReleasedHorizontalSlides(_dt);
+        this._updateInsertionQuietAge(_dt);
+        this._anchorCoverRefreshTimer += _dt > 0 && _dt < 0.25 ? _dt : 1 / 60;
+        if (this._anchorCoverRefreshTimer >= ANCHOR_COVER_REFRESH_INTERVAL) {
+            this._anchorCoverRefreshTimer = 0;
+            this._refreshAnchorCoverState();
+        }
         this._checkBoardsOutOfBounds();
     }
 
@@ -262,7 +343,7 @@ export class LevelController extends Component {
         this._buildHud();
     }
 
-    private _drawBackground(g: Graphics) {
+    private _drawBackground(g: Graphics, level8ReferenceStyle: boolean = false) {
         // The Graphics origin is the node center. Convert PLAY_ZONE (godot pixel rect)
         // to local rectangle inside GameRoot.
         // Outer brown background.
@@ -270,8 +351,45 @@ export class LevelController extends Component {
         g.rect(-VIEWPORT_WIDTH / 2, -VIEWPORT_HEIGHT / 2, VIEWPORT_WIDTH, VIEWPORT_HEIGHT);
         g.fill();
 
-        // Play zone (tan).
+        // Play zone. Level 8 uses the warmer rounded wooden plate visible in
+        // its source reference; other levels retain the established flat board.
         const zoneTopLeft = g2c(PLAY_ZONE.left, PLAY_ZONE.top);
+        if (level8ReferenceStyle) {
+            const x = zoneTopLeft.x + 3;
+            const y = zoneTopLeft.y - PLAY_ZONE.height + 9;
+            const width = PLAY_ZONE.width - 6;
+            const height = PLAY_ZONE.height - 14;
+            g.fillColor = new Color(91, 61, 37, 255);
+            g.roundRect(x, y, width, height, 24);
+            g.fill();
+            g.fillColor = new Color(242, 181, 82, 255);
+            g.roundRect(x + 4, y + 4, width - 8, height - 8, 20);
+            g.fill();
+
+            // Broad low-contrast grain strokes reproduce the sparse, soft
+            // background grain without introducing another texture asset.
+            g.lineWidth = 4;
+            g.strokeColor = new Color(218, 140, 57, 30);
+            const grainOffsets = [54, 151, 264, 376, 501, 623];
+            const grainBends = [-12, 8, -6, 13, -9, 7];
+            for (let i = 0; i < grainOffsets.length; i++) {
+                const grainY = y + grainOffsets[i];
+                const bend = grainBends[i];
+                g.moveTo(x + 18, grainY);
+                g.bezierCurveTo(
+                    x + 135, grainY + bend,
+                    x + 340, grainY - bend,
+                    x + width - 18, grainY + bend * 0.4,
+                );
+            }
+            g.stroke();
+
+            g.lineWidth = 2;
+            g.strokeColor = new Color(255, 224, 151, 205);
+            g.roundRect(x + 7, y + 7, width - 14, height - 14, 17);
+            g.stroke();
+            return;
+        }
         g.fillColor = new Color(235, 191, 122, 255);
         g.rect(zoneTopLeft.x, zoneTopLeft.y - PLAY_ZONE.height, PLAY_ZONE.width, PLAY_ZONE.height);
         g.fill();
@@ -296,14 +414,27 @@ export class LevelController extends Component {
         }
         const g = gfx.getComponent(Graphics)!;
         g.clear();
+        const level8ReferenceStyle = this._isLevel8ReferenceStyle();
         for (const anchor of this._anchors) {
             if (!anchor || !anchor.node || !anchor.node.isValid) continue;
             const lp = anchor.node.position;
+            if (level8ReferenceStyle) {
+                g.fillColor = new Color(234, 156, 124, 80);
+                g.circle(lp.x, lp.y, 24.5);
+                g.fill();
+                g.fillColor = new Color(113, 78, 58, 205);
+                g.circle(lp.x, lp.y, 20.5);
+                g.fill();
+                g.fillColor = new Color(50, 47, 44, 255);
+                g.circle(lp.x, lp.y, 15.5);
+                g.fill();
+                continue;
+            }
             g.fillColor = new Color(64, 41, 20, 255);
-            g.circle(lp.x, lp.y, BOLT_RADIUS + 1);
+            g.circle(lp.x, lp.y, VISUAL_HOLE_OUTER_RADIUS);
             g.fill();
             g.fillColor = new Color(13, 8, 5, 255);
-            g.circle(lp.x, lp.y, BOLT_RADIUS - 1);
+            g.circle(lp.x, lp.y, VISUAL_HOLE_INNER_RADIUS);
             g.fill();
         }
     }
@@ -525,7 +656,7 @@ export class LevelController extends Component {
             collisionWidth: data.collisionWidth,
             collisionHeight: data.collisionHeight,
             circleRadius: 0,
-            shape: 'capsule',
+            shape: 'roundedRect',
             holeOffsets: data.holeOffsets,
             attachedAnchors: data.attachedAnchors,
         };
@@ -618,11 +749,21 @@ export class LevelController extends Component {
         if (piece.shape === 'circle') {
             outside = Math.max(Math.sqrt(local.x * local.x + local.y * local.y) - piece.circleRadius, 0);
         } else {
-            const rCapsule = this._woodCapsuleRadius(piece.collisionWidth, piece.collisionHeight);
-            const halfSegment = Math.max(piece.collisionWidth * 0.5 - rCapsule, 0);
-            const closestX = Math.max(-halfSegment, Math.min(halfSegment, local.x));
-            const dx = local.x - closestX;
-            outside = Math.max(Math.sqrt(dx * dx + local.y * local.y) - rCapsule, 0);
+            const halfW = Math.max(piece.collisionWidth * 0.5 - WOOD_COLLISION_SKIN, 0);
+            const halfH = Math.max(piece.collisionHeight * 0.5 - WOOD_COLLISION_SKIN, 0);
+            const radius = Math.max(Math.min(
+                WOOD_CORNER_RADIUS - WOOD_COLLISION_SKIN,
+                halfW,
+                halfH
+            ), 0);
+            const qx = Math.abs(local.x) - Math.max(halfW - radius, 0);
+            const qy = Math.abs(local.y) - Math.max(halfH - radius, 0);
+            outside = Math.max(
+                Math.hypot(Math.max(qx, 0), Math.max(qy, 0))
+                    + Math.min(Math.max(qx, qy), 0)
+                    - radius,
+                0
+            );
         }
         return outside < radius;
     }
@@ -642,6 +783,12 @@ export class LevelController extends Component {
 
         const lv = this.levels[index];
         this._currentInstruction = lv.instruction || DEFAULT_INSTRUCTION;
+
+        const bgGfx = this._backgroundRoot?.getComponent(Graphics);
+        if (bgGfx) {
+            bgGfx.clear();
+            this._drawBackground(bgGfx, this._isLevel8ReferenceStyle());
+        }
 
         for (const ad of lv.anchors) {
             this._spawnAnchor(ad);
@@ -671,6 +818,10 @@ export class LevelController extends Component {
                 if (anchor) this._attachBoardIfPossible(board, anchor);
             }
         }
+        // Joint creation can wake dynamic bodies. Sleep only after every
+        // authored constraint has been created so a freshly loaded level does
+        // not settle, swing, or fall before the player moves a screw.
+        this._sleepInitiallyConstrainedBoards();
 
         this._boardsTotal = this._boards.length;
         if (this._levelLabel) this._levelLabel.string = lv.title;
@@ -691,13 +842,32 @@ export class LevelController extends Component {
         this._boardById.clear();
         this._anchorBoardLinks.clear();
         this._anchorJointLinks.clear();
-        this._releasedAges.clear();
-        this._releasedStallAges.clear();
-        this._releasedNudgeSigns.clear();
+        this._pendingSupportActivations.clear();
+        this._releasedHorizontalSlides.clear();
+        this._anchorCoverRefreshTimer = 0;
+        this._insertionQuietAge = INSERTION_SETTLE_REQUIRED_TIME;
         this._selectedAnchor = null;
 
-        if (this._anchorsRoot) this._anchorsRoot.removeAllChildren();
-        if (this._boardsRoot) this._boardsRoot.removeAllChildren();
+        this._destroyChildren(this._anchorsRoot);
+        this._destroyChildren(this._boardsRoot);
+    }
+
+    private _destroyChildren(parent: Node | null) {
+        if (!parent) return;
+        for (const child of parent.children.slice()) {
+            child.removeFromParent();
+            child.destroy();
+        }
+    }
+
+    private _sleepInitiallyConstrainedBoards() {
+        for (const board of this._boards) {
+            const rb = board.rigidBody;
+            if (!board.isValid || !rb || this._getBoardSupportCount(board) === 0) continue;
+            rb.linearVelocity = new Vec2(0, 0);
+            rb.angularVelocity = 0;
+            rb.sleep();
+        }
     }
 
     private _spawnAnchor(data: AnchorData) {
@@ -727,6 +897,10 @@ export class LevelController extends Component {
         boltSprite.spriteFrame = this._boltInHoleFrame;
         boltSprite.sizeMode = Sprite.SizeMode.CUSTOM;
         boltNode.getComponent(UITransform)!.setContentSize(BOLT_DIAMETER, BOLT_DIAMETER);
+        if (this._isLevel8ReferenceStyle()) {
+            boltSprite.color = new Color(255, 255, 245, 255);
+            boltNode.setScale(1.12, 1.12, 1);
+        }
 
         // Component setup.
         const anchor = n.addComponent(AnchorPoint);
@@ -770,33 +944,57 @@ export class LevelController extends Component {
         ui.setAnchorPoint(0.5, 0.5);
 
         const gfx = n.addComponent(Graphics);
-        gfx.fillColor = new Color(188, 119, 55, 245);
+        const level8ReferenceStyle = this._isLevel8ReferenceStyle();
+        gfx.fillColor = level8ReferenceStyle
+            ? new Color(211, 139, 72, 250)
+            : new Color(188, 119, 55, 245);
         gfx.circle(0, 0, data.radius);
         gfx.fill();
+        if (level8ReferenceStyle) {
+            gfx.fillColor = new Color(250, 189, 111, 58);
+            gfx.circle(-2, 3, data.radius - 4);
+            gfx.fill();
+        }
         gfx.lineWidth = 2.5;
         gfx.strokeColor = new Color(13, 8, 5, 245);
         gfx.circle(0, 0, data.radius);
         gfx.stroke();
 
-        // Concentric wood-grain rings, matching the reference-image circular pads.
-        gfx.lineWidth = 1.2;
-        gfx.strokeColor = new Color(135, 82, 39, 100);
-        gfx.circle(data.radius * 0.08, -data.radius * 0.02, data.radius * 0.56);
-        gfx.stroke();
-        gfx.circle(-data.radius * 0.10, data.radius * 0.04, data.radius * 0.82);
-        gfx.stroke();
+        if (level8ReferenceStyle) {
+            // The two source disks use sparse vertical grain instead of rings.
+            gfx.lineWidth = 1.5;
+            gfx.strokeColor = new Color(143, 79, 36, 80);
+            for (const offset of [-0.55, -0.28, 0, 0.28, 0.55]) {
+                const x = data.radius * offset;
+                const halfSpan = data.radius * Math.sqrt(Math.max(0, 0.72 - offset * offset));
+                gfx.moveTo(x, -halfSpan);
+                gfx.bezierCurveTo(
+                    x - data.radius * 0.08, -halfSpan * 0.35,
+                    x + data.radius * 0.08, halfSpan * 0.35,
+                    x, halfSpan,
+                );
+            }
+            gfx.stroke();
+        } else {
+            // Concentric wood-grain rings, matching the other reference-image pads.
+            gfx.lineWidth = 1.2;
+            gfx.strokeColor = new Color(135, 82, 39, 100);
+            gfx.circle(data.radius * 0.08, -data.radius * 0.02, data.radius * 0.56);
+            gfx.stroke();
+            gfx.circle(-data.radius * 0.10, data.radius * 0.04, data.radius * 0.82);
+            gfx.stroke();
+        }
 
         const padHoles = data.holeOffsets ?? [{ x: 0, y: 0 }];
         // Holes are visible after the screw leaves, covered by screw sprites
         // while occupied because the Anchors root is drawn above Boards.
         for (const h of padHoles) {
-            gfx.fillColor = new Color(40, 24, 12, 255);
-            gfx.circle(h.x, h.y, BOLT_RADIUS - 2);
+            gfx.fillColor = new Color(64, 38, 20, 220);
+            gfx.circle(h.x, h.y, VISUAL_HOLE_OUTER_RADIUS);
             gfx.fill();
-            gfx.lineWidth = 2.5;
-            gfx.strokeColor = new Color(64, 38, 20, 220);
-            gfx.circle(h.x, h.y, BOLT_RADIUS - 1);
-            gfx.stroke();
+            gfx.fillColor = new Color(40, 24, 12, 255);
+            gfx.circle(h.x, h.y, VISUAL_HOLE_INNER_RADIUS);
+            gfx.fill();
         }
 
         const body = n.addComponent(RigidBody2D);
@@ -804,7 +1002,8 @@ export class LevelController extends Component {
         body.linearDamping = 0.08;
         body.angularDamping = 0.04;
         body.gravityScale = 1.0;
-        body.allowSleep = false;
+        body.allowSleep = true;
+        body.awakeOnLoad = false;
         body.enabledContactListener = false;
 
         const collider = n.addComponent(CircleCollider2D);
@@ -855,6 +1054,23 @@ export class LevelController extends Component {
         sprite.spriteFrame = this._woodFrames.get(data.textureIndex) ?? this._woodFrames.get(1)!;
         spriteUI.setContentSize(data.collisionWidth, data.collisionHeight);
 
+        if (this._isLevel8ReferenceStyle()) {
+            const toneNode = new Node('WoodTone');
+            toneNode.layer = n.layer;
+            toneNode.parent = n;
+            toneNode.addComponent(UITransform).setContentSize(data.collisionWidth, data.collisionHeight);
+            const tone = toneNode.addComponent(Graphics);
+            tone.fillColor = new Color(230, 171, 91, 70);
+            tone.roundRect(
+                -data.collisionWidth * 0.5 + 3,
+                -data.collisionHeight * 0.5 + 3,
+                data.collisionWidth - 6,
+                data.collisionHeight - 6,
+                Math.max(4, WOOD_CORNER_RADIUS - 3),
+            );
+            tone.fill();
+        }
+
         // Hole overlay (we can't punch holes through the sprite via shader in this simple
         // port, but we draw a dark hole ring on top of the wood at each hole offset).
         const overlay = new Node('Holes');
@@ -865,13 +1081,12 @@ export class LevelController extends Component {
         for (const h of data.holeOffsets) {
             // hole offsets are authored in board-local space (X along board length, Y across width).
             // Draw a deep socket: dark fill + bright rim shadow.
-            overlayGfx.fillColor = new Color(40, 24, 12, 255);
-            overlayGfx.circle(h.x, h.y, BOLT_RADIUS - 2);
+            overlayGfx.fillColor = new Color(64, 38, 20, 220);
+            overlayGfx.circle(h.x, h.y, VISUAL_HOLE_OUTER_RADIUS);
             overlayGfx.fill();
-            overlayGfx.lineWidth = 2.5;
-            overlayGfx.strokeColor = new Color(64, 38, 20, 220);
-            overlayGfx.circle(h.x, h.y, BOLT_RADIUS - 1);
-            overlayGfx.stroke();
+            overlayGfx.fillColor = new Color(40, 24, 12, 255);
+            overlayGfx.circle(h.x, h.y, VISUAL_HOLE_INNER_RADIUS);
+            overlayGfx.fill();
         }
 
         // Physics.
@@ -880,10 +1095,11 @@ export class LevelController extends Component {
         body.linearDamping = data.linearDamp;
         body.angularDamping = data.angularDamp;
         body.gravityScale = 1.0;
-        body.allowSleep = false;
+        body.allowSleep = true;
+        body.awakeOnLoad = false;
         body.enabledContactListener = false;
 
-        const colliders = this._addWoodCapsuleColliders(n, data.collisionWidth, data.collisionHeight);
+        const collider = this._addWoodRoundedRectCollider(n, data.collisionWidth, data.collisionHeight);
 
         // BoardPiece component.
         const board = n.addComponent(BoardPiece);
@@ -893,11 +1109,13 @@ export class LevelController extends Component {
         board.holeOffsets = data.holeOffsets.map((h) => new Vec2(h.x, h.y));
         board.renderOrder = data.renderOrder;
         board.rigidBody = body;
-        board.collider = colliders[0] ?? null;
-        board.shape = 'capsule';
-        board.capsuleRadius = this._woodCapsuleRadius(data.collisionWidth, data.collisionHeight);
+        board.collider = collider;
+        board.shape = 'roundedRect';
+        board.cornerRadius = WOOD_CORNER_RADIUS;
+        board.collisionInset = WOOD_COLLISION_SKIN;
         board.spriteNode = spriteNode;
         board.overlayNode = overlay;
+        collider.on(Contact2DType.PRE_SOLVE, this._onBoardPreSolve, this);
 
         // Z order via siblingIndex (higher renderOrder = drawn last = on top).
         // We'll sort after all boards are added.
@@ -906,42 +1124,34 @@ export class LevelController extends Component {
         this._boardById.set(data.id, board);
     }
 
-    private _woodCapsuleRadius(collisionWidth: number, collisionHeight: number): number {
-        const insetHeight = Math.max(collisionHeight - WOOD_COLLISION_SKIN, 12);
-        return Math.max(6, Math.min(insetHeight * 0.5, collisionWidth * 0.5));
-    }
-
-    private _addWoodCapsuleColliders(
+    private _addWoodRoundedRectCollider(
         node: Node,
         collisionWidth: number,
         collisionHeight: number
-    ): (BoxCollider2D | CircleCollider2D)[] {
-        const radius = this._woodCapsuleRadius(collisionWidth, collisionHeight);
-        const coreLength = Math.max(collisionWidth - radius * 2, 1);
-        const colliders: (BoxCollider2D | CircleCollider2D)[] = [];
-
-        const core = node.addComponent(BoxCollider2D);
-        core.size = new Size(coreLength, radius * 2);
-        core.offset = new Vec2(0, 0);
-        this._applyWoodColliderMaterial(core);
-        colliders.push(core);
-
-        // Two circular caps remove the old 90-degree rectangle corners. This
-        // still blocks screws like a physical wooden strip, but lets it slide
-        // around pegs instead of wedging on a sharp AABB corner.
-        const capOffset = coreLength * 0.5;
-        for (const x of [-capOffset, capOffset]) {
-            const cap = node.addComponent(CircleCollider2D);
-            cap.radius = radius;
-            cap.offset = new Vec2(x, 0);
-            this._applyWoodColliderMaterial(cap);
-            colliders.push(cap);
-        }
-
-        return colliders;
+    ): PolygonCollider2D {
+        const halfW = Math.max(collisionWidth * 0.5 - WOOD_COLLISION_SKIN, 1);
+        const halfH = Math.max(collisionHeight * 0.5 - WOOD_COLLISION_SKIN, 1);
+        const radius = Math.max(Math.min(
+            WOOD_CORNER_RADIUS - WOOD_COLLISION_SKIN,
+            halfW,
+            halfH
+        ), 0);
+        const collider = node.addComponent(PolygonCollider2D);
+        collider.points = [
+            new Vec2(-halfW + radius, -halfH),
+            new Vec2(halfW - radius, -halfH),
+            new Vec2(halfW, -halfH + radius),
+            new Vec2(halfW, halfH - radius),
+            new Vec2(halfW - radius, halfH),
+            new Vec2(-halfW + radius, halfH),
+            new Vec2(-halfW, halfH - radius),
+            new Vec2(-halfW, -halfH + radius),
+        ];
+        this._applyWoodColliderMaterial(collider);
+        return collider;
     }
 
-    private _applyWoodColliderMaterial(collider: BoxCollider2D | CircleCollider2D) {
+    private _applyWoodColliderMaterial(collider: PolygonCollider2D) {
         collider.friction = WOOD_FRICTION;
         collider.restitution = WOOD_RESTITUTION;
         collider.density = WOOD_DENSITY;
@@ -951,9 +1161,10 @@ export class LevelController extends Component {
 
     private _setBoardCollisionGroup(board: BoardPiece, group: number) {
         if (!board.node || !board.node.isValid) return;
-        const colliders: (BoxCollider2D | CircleCollider2D)[] = [
+        const colliders: (BoxCollider2D | CircleCollider2D | PolygonCollider2D)[] = [
             ...board.node.getComponents(BoxCollider2D),
             ...board.node.getComponents(CircleCollider2D),
+            ...board.node.getComponents(PolygonCollider2D),
         ];
         for (const collider of colliders) {
             collider.group = group;
@@ -1005,8 +1216,13 @@ export class LevelController extends Component {
             return;
         }
 
+        if (!this._isInsertionPhysicsSettledAt(anchor)) {
+            this._setInstruction('目标孔附近的木条还在移动，等它稳定后再插入。');
+            return;
+        }
+
         if (this._isAnchorBlocked(anchor)) {
-            this._setInstruction('这个空位被木条的实体部分挡住了。');
+            this._setInstruction('这个空位被木条或圆盘的实体部分挡住了。');
             return;
         }
 
@@ -1017,12 +1233,19 @@ export class LevelController extends Component {
         const source = this._selectedAnchor!;
         const detached = this._detachAnchor(source);
         source.setBoltPresent(false);
+        this._pendingSupportActivations.delete(source);
         source.setSelected(false);
         target.setBoltPresent(true);
+        this._insertionQuietAge = 0;
+        // Keep the visual screw visible immediately, but do not let its solid
+        // peg collider participate until all detach/reattach bookkeeping below
+        // is complete and the delayed overlap gate has run. This avoids a
+        // one-frame Box2D separation impulse when a valid visual hole is close
+        // to other layered wood.
+        this._setSupportColliderEnabled(target, false);
         this._selectedAnchor = null;
 
         const attached = this._attachAllPossibleBoards(target);
-        this._refreshAnchorCoverState();
 
         let releasedCount = 0;
         let partial = 0;
@@ -1039,6 +1262,9 @@ export class LevelController extends Component {
                 this._wakeFullyReleasedPiece(board);
             }
         }
+
+        this._deferSupportActivationIfOverlapping(target, SUPPORT_INSERT_ACTIVATION_DELAY);
+        this._refreshAnchorCoverState();
 
         if (releasedCount > 0) {
             this._setInstruction(releasedCount > 1
@@ -1064,273 +1290,678 @@ export class LevelController extends Component {
     private _wakePartiallyReleasedPiece(board: BoardPiece) {
         const rb = board.rigidBody;
         if (!rb) return;
-        // A piece with remaining screws must stay pinned by those screws. Do
-        // not apply a center linear impulse here: for vertical 3-hole strips it
-        // can pull against the middle hinge and look like the second screw did
-        // not hold. Only wake/settle it and, in the single-lower-pivot case,
-        // add a tiny angular-only nudge so it may start rotating around the
-        // still-attached screw without translating away from it.
+        this._stopReleasedHorizontalSlide(board);
+        // A piece with remaining screws stays governed by its hinge(s), gravity,
+        // and peg contacts. Never inject a center/linear impulse: that violates
+        // the constraint solver and was the main source of wood visibly popping
+        // away from a screw. The one exact upright lower-pivot exception below
+        // receives only a one-time minimal angular start.
         rb.wakeUp();
         this._setBoardCollisionGroup(board, GROUP_BOARD_PINNED);
-        this._clampPartiallySupportedVelocity(board);
 
-        if (this._isNearVerticalWood(board) && this._hasSingleLowerSupport(board)) {
-            this._applyAnchoredVerticalPivotNudge(board);
+        if (this._isNearAnchoredVerticalPivotWood(board)) {
+            if (this._hasSingleUpperHangingSupport(board)) {
+                this._settleUpperHangingVerticalPiece(board);
+                return;
+            }
+            if (this._hasSingleLowerSupport(board)) {
+                // A perfectly upright body pinned below its center has exactly
+                // zero gravitational torque. Apply one small angular impulse to
+                // choose a side, then leave all subsequent motion to Box2D.
+                this._applyAnchoredVerticalPivotNudge(board);
+            }
         }
     }
 
     private _wakeFullyReleasedPiece(board: BoardPiece) {
         const rb = board.rigidBody;
         if (!rb) return;
-        this._trackReleasedPiece(board);
-        rb.wakeUp();
-        if (board.shape !== 'circle') {
-            if (this._isNearVerticalWood(board)) {
-                this._applyVerticalToppleKick(board, 0.9);
-                return;
-            }
-            const releaseSign = board.node.position.x < 0 ? -1 : 1;
-            rb.applyLinearImpulseToCenter(new Vec2(releaseSign * 0.025, -0.055), true);
-            rb.applyAngularImpulse(releaseSign * 0.006, true);
+        if (this._isLevel8ReferenceStyle()) {
+            // The reference packs a dense screw grid below several released
+            // pieces. Only a genuinely zero-support piece enters the isolated
+            // released group; that group ignores overlapping wood layers but
+            // deliberately retains solid screw-support contacts for both wood
+            // strips and circular pads.
+            this._stopReleasedHorizontalSlide(board);
+            this._setBoardCollisionGroup(board, GROUP_LEVEL8_FULLY_RELEASED);
+            rb.allowSleep = false;
+            rb.enabledContactListener = false;
+            rb.wakeUp();
             return;
         }
-
-        // Circular pads use a real CircleCollider2D; once no screw supports
-        // remain, add a tangential impulse + angular velocity so the visible
-        // grain rolls instead of sliding/falling like a rectangular board.
-        const rollSign = board.node.position.x < 0 ? -1 : 1;
-        rb.applyLinearImpulseToCenter(new Vec2(rollSign * 0.10, -0.04), true);
-        rb.applyAngularImpulse(-rollSign * 0.018, true);
-        rb.angularVelocity = -rollSign * Math.max(Math.abs(rb.angularVelocity), 1.8);
-    }
-
-    private _trackReleasedPiece(board: BoardPiece) {
+        if (board.shape !== 'circle') {
+            // Cocos registers a Box2D fixture for PRE_SOLVE reporting only
+            // while regenerating that fixture. Enable reporting before the
+            // group change calls collider.apply(), otherwise toggling this flag
+            // afterward leaves the released fixture absent from the contact
+            // listener and the native friction override never runs.
+            rb.allowSleep = true;
+            rb.enabledContactListener = true;
+            this._releasedHorizontalSlides.set(board, {
+                age: 0,
+                releaseY: board.node.worldPosition.y,
+                sawMajorFall: false,
+                gliding: false,
+                completed: false,
+                quietAge: 0,
+                surfaceCollisionsEnabled: false,
+                glidingOnBoardSurface: false,
+            });
+        }
         this._setBoardCollisionGroup(board, GROUP_BOARD_RELEASED);
-        this._releasedAges.set(board, 0);
-        this._releasedStallAges.set(board, 0);
-        this._releasedNudgeSigns.set(board, board.node.position.x < 0 ? -1 : 1);
+        rb.wakeUp();
     }
 
     private _untrackReleasedPiece(board: BoardPiece) {
-        this._releasedAges.delete(board);
-        this._releasedStallAges.delete(board);
-        this._releasedNudgeSigns.delete(board);
+        this._stopReleasedHorizontalSlide(board);
         if (board.isValid && this._getBoardSupportCount(board) > 0) {
             this._setBoardCollisionGroup(board, GROUP_BOARD_PINNED);
         }
     }
 
-    private _assistReleasedPieces(dt: number) {
-        if (this._releasedAges.size === 0) return;
+    private _stopReleasedHorizontalSlide(board: BoardPiece) {
+        const rb = board.rigidBody;
+        const state = this._releasedHorizontalSlides.get(board);
+        if (state?.surfaceCollisionsEnabled && board.isValid) {
+            this._setBoardCollisionGroup(board, GROUP_BOARD_RELEASED);
+        }
+        this._releasedHorizontalSlides.delete(board);
+        if (!rb) return;
+        rb.allowSleep = true;
+        rb.enabledContactListener = false;
+    }
+
+    private _updateReleasedHorizontalSlides(dt: number) {
+        if (this._releasedHorizontalSlides.size === 0) return;
         const step = dt > 0 && dt < 0.1 ? dt : 1 / 60;
-        for (const board of Array.from(this._releasedAges.keys())) {
-            if (!board.isValid || !board.rigidBody) {
-                this._untrackReleasedPiece(board);
-                continue;
-            }
-            if (this._getBoardSupportCount(board) > 0) {
-                this._untrackReleasedPiece(board);
-                continue;
-            }
 
-            this._clampReleasedVelocity(board);
-            const age = (this._releasedAges.get(board) ?? 0) + step;
-            this._releasedAges.set(board, age);
-            this._assistNearHorizontalSlide(board, age);
-            this._assistNearVerticalFall(board, age);
-            if (age < RELEASE_FREE_GRACE) continue;
-
+        for (const [board, state] of Array.from(this._releasedHorizontalSlides.entries())) {
             const rb = board.rigidBody;
+            if (!board.isValid || !rb) {
+                this._releasedHorizontalSlides.delete(board);
+                continue;
+            }
+            if (board.shape === 'circle' || this._getBoardSupportCount(board) > 0) {
+                this._stopReleasedHorizontalSlide(board);
+                continue;
+            }
+
+            state.age += step;
             const velocity = rb.linearVelocity;
-            const linearSpeed = Math.hypot(velocity.x, velocity.y);
-            const angularSpeed = Math.abs(rb.angularVelocity);
-            const stalled = linearSpeed < RELEASE_STALL_LINEAR_SPEED
-                && angularSpeed < RELEASE_STALL_ANGULAR_SPEED;
+            const fallDistance = state.releaseY - board.node.worldPosition.y;
+            if (fallDistance >= FREE_HORIZONTAL_SLIDE_MAJOR_FALL_DISTANCE
+                || velocity.y <= -FREE_HORIZONTAL_SLIDE_MAJOR_FALL_SPEED) {
+                state.sawMajorFall = true;
+            }
 
-            if (!stalled) {
-                this._releasedStallAges.set(board, 0);
+            if (state.completed) {
+                if (state.glidingOnBoardSurface) {
+                    // Keep the selective board contact alive after coming to
+                    // rest so the strip remains on the lower wood. If either
+                    // body later tips or falls, return to the ordinary ghost
+                    // group before any cross-layer impulse can be solved.
+                    const remainsOnStableBoardSurface = this._isStableHorizontalBoardSurface(board);
+                    if (remainsOnStableBoardSurface) continue;
+                    state.completed = false;
+                    state.glidingOnBoardSurface = false;
+                    state.quietAge = 0;
+                    this._setReleasedBoardSurfaceCollisions(board, state, false);
+                    rb.allowSleep = true;
+                    continue;
+                }
+
+                // Screw-support contacts need PRE_SOLVE briefly to restore the
+                // normal mixed friction, then can return to ordinary sleeping.
+                state.quietAge += step;
+                if (state.quietAge >= FREE_HORIZONTAL_SLIDE_STOP_QUIET_TIME) {
+                    this._stopReleasedHorizontalSlide(board);
+                }
+                continue;
+            }
+            if (!state.gliding) {
+                const shouldEnableBoardSurface = this._canArmReleasedBoardSurface(board, state);
+                this._setReleasedBoardSurfaceCollisions(board, state, shouldEnableBoardSurface);
+
+                // A released strip that settles without ever qualifying (for
+                // example, no horizontal momentum or a tipped landing) no
+                // longer needs contact callbacks. Do not keep a dormant body
+                // in the tracking map indefinitely.
+                if (!rb.isAwake()) this._stopReleasedHorizontalSlide(board);
                 continue;
             }
 
-            const stallAge = (this._releasedStallAges.get(board) ?? 0) + step;
-            if (stallAge < RELEASE_STALL_TIME) {
-                this._releasedStallAges.set(board, stallAge);
+            const remainsAStableHorizontalSlide = this._isNearHorizontalFreeWood(board)
+                && Math.abs(rb.angularVelocity) <= FREE_HORIZONTAL_SLIDE_MAX_ANGULAR_SPEED
+                && Math.abs(velocity.y) <= FREE_HORIZONTAL_SLIDE_MAX_VERTICAL_SPEED;
+            if (!remainsAStableHorizontalSlide) {
+                // It bounced, tipped, or fell off the support. Restore ordinary
+                // sleep/friction behavior; a later genuine landing may qualify
+                // again without carrying any artificial velocity across states.
+                state.gliding = false;
+                state.glidingOnBoardSurface = false;
+                state.quietAge = 0;
+                this._setReleasedBoardSurfaceCollisions(board, state, false);
+                rb.allowSleep = true;
                 continue;
             }
 
-            // Last-resort anti-deadlock assist: only unsupported pieces that
-            // have already stopped moving receive a tiny shove.
-            // This preserves normal puzzle logic while preventing a released
-            // wood strip from permanently balancing on screw pegs.
-            const sign = this._releasedNudgeSigns.get(board) ?? 1;
-            this._releasedStallAges.set(board, 0);
-            if (board.shape === 'circle') {
-                this._releasedNudgeSigns.set(board, -sign);
-                rb.applyLinearImpulseToCenter(new Vec2(sign * 0.045, -0.025), true);
-                rb.applyAngularImpulse(-sign * 0.012, true);
-                rb.angularVelocity = -sign * Math.max(Math.abs(rb.angularVelocity), 1.2);
-            } else if (this._isNearHorizontalWood(board)) {
-                // Horizontal strips can balance flat on screw pegs. Prefer a
-                // very small sideways shove in the current inertia direction,
-                // not an alternating left/right wiggle.
-                const slideSign = this._horizontalInertiaSign(board);
-                const currentVx = rb.linearVelocity.x;
-                const sideImpulse = Math.abs(currentVx) < HORIZONTAL_STALL_MAX_SIDE_SPEED
-                    ? slideSign * HORIZONTAL_STALL_SIDE_IMPULSE
-                    : 0;
-                rb.applyLinearImpulseToCenter(new Vec2(sideImpulse, -HORIZONTAL_STALL_DOWN_IMPULSE), true);
-                rb.applyAngularImpulse(slideSign * 0.0015, true);
-            } else if (this._isNearVerticalWood(board)) {
-                this._applyVerticalToppleKick(board, 1.0);
-            } else {
-                this._releasedNudgeSigns.set(board, -sign);
-                rb.applyLinearImpulseToCenter(new Vec2(sign * 0.045, -0.065), true);
-                rb.applyAngularImpulse(sign * 0.008, true);
+            if (Math.abs(velocity.x) > FREE_HORIZONTAL_SLIDE_STOP_SPEED) {
+                state.quietAge = 0;
+                continue;
             }
-            this._clampReleasedVelocity(board);
+
+            state.quietAge += step;
+            if (state.quietAge >= FREE_HORIZONTAL_SLIDE_STOP_QUIET_TIME) {
+                state.gliding = false;
+                state.completed = true;
+                state.quietAge = 0;
+                rb.allowSleep = true;
+            }
         }
     }
 
-    private _clampReleasedVelocity(board: BoardPiece) {
+    private _setReleasedBoardSurfaceCollisions(
+        board: BoardPiece,
+        state: ReleasedHorizontalSlideState,
+        enabled: boolean
+    ) {
+        if (state.surfaceCollisionsEnabled === enabled) return;
+        state.surfaceCollisionsEnabled = enabled;
         const rb = board.rigidBody;
-        if (!rb) return;
-        const v = rb.linearVelocity;
-        const speed = Math.hypot(v.x, v.y);
-        if (speed > RELEASE_MAX_LINEAR_SPEED) {
-            const scale = RELEASE_MAX_LINEAR_SPEED / speed;
-            rb.linearVelocity = new Vec2(v.x * scale, v.y * scale);
-        }
-        const av = rb.angularVelocity;
-        if (Math.abs(av) > RELEASE_MAX_ANGULAR_SPEED) {
-            rb.angularVelocity = Math.sign(av) * RELEASE_MAX_ANGULAR_SPEED;
-        }
+        if (rb) rb.enabledContactListener = true;
+        this._setBoardCollisionGroup(
+            board,
+            enabled ? GROUP_BOARD_FREE_SURFACE : GROUP_BOARD_RELEASED
+        );
     }
 
-    private _clampPartiallySupportedVelocity(board: BoardPiece) {
+    private _canArmReleasedBoardSurface(
+        board: BoardPiece,
+        state: ReleasedHorizontalSlideState
+    ): boolean {
         const rb = board.rigidBody;
-        if (!rb) return;
-        this._releasedAges.delete(board);
-        this._releasedStallAges.delete(board);
-
-        const v = rb.linearVelocity;
-        const speed = Math.hypot(v.x, v.y);
-        if (speed > PARTIAL_MAX_LINEAR_SPEED) {
-            const scale = PARTIAL_MAX_LINEAR_SPEED / speed;
-            rb.linearVelocity = new Vec2(v.x * scale, v.y * scale);
-        }
-        const av = rb.angularVelocity;
-        if (Math.abs(av) > PARTIAL_MAX_ANGULAR_SPEED) {
-            rb.angularVelocity = Math.sign(av) * PARTIAL_MAX_ANGULAR_SPEED;
-        }
-    }
-
-    private _assistNearHorizontalSlide(board: BoardPiece, age: number) {
-        if (age < HORIZONTAL_SLIDE_ASSIST_DELAY) return;
-        if (!this._isNearHorizontalWood(board) || !board.rigidBody) return;
-
-        const rb = board.rigidBody;
+        if (!rb || this._getBoardSupportCount(board) > 0) return false;
         const velocity = rb.linearVelocity;
-        // Once it is already falling clearly, normal gravity should own the
-        // motion. The assist is only for flat strips balancing on pegs.
-        if (velocity.y < -90) return;
-
-        const sign = this._horizontalInertiaSign(board);
-        const speedAlongSlide = velocity.x * sign;
-        if (speedAlongSlide < HORIZONTAL_SLIDE_MAX_SPEED) {
-            rb.applyLinearImpulseToCenter(new Vec2(sign * HORIZONTAL_SLIDE_IMPULSE, -0.001), true);
-        }
-
-        // Keep a tiny visible slide so static peg contacts do not swallow every
-        // impulse. This is intentionally slow and follows the existing inertia.
-        const minSlideSpeed = HORIZONTAL_SLIDE_TARGET_SPEED * 0.6;
-        if (speedAlongSlide < minSlideSpeed) {
-            rb.linearVelocity = new Vec2(
-                sign * minSlideSpeed,
-                Math.min(velocity.y, -HORIZONTAL_SLIDE_MIN_DOWN_SPEED)
-            );
-        }
+        return state.age >= FREE_HORIZONTAL_SLIDE_MIN_RELEASE_AGE
+            && state.sawMajorFall
+            && this._isNearHorizontalFreeWood(board)
+            && Math.abs(rb.angularVelocity) <= FREE_HORIZONTAL_SLIDE_MAX_ANGULAR_SPEED
+            && velocity.y < -0.1
+            && Math.abs(velocity.x) >= FREE_HORIZONTAL_SLIDE_MIN_START_SPEED
+            && this._hasPotentialHorizontalBoardSurfaceBelow(board);
     }
 
-    private _assistNearVerticalFall(board: BoardPiece, age: number) {
-        if (age < VERTICAL_RELEASE_ASSIST_DELAY) return;
-        if (!this._isNearVerticalWood(board) || !board.rigidBody) return;
+    private _hasPotentialHorizontalBoardSurfaceBelow(board: BoardPiece): boolean {
+        const ownAabb = board.collider?.enabled ? board.collider.worldAABB : null;
+        if (!ownAabb) return false;
 
+        for (const other of this._boards) {
+            if (other === board || !other.isValid || !this._isStableHorizontalBoardSurface(other)) {
+                continue;
+            }
+            if (other.node.worldPosition.y >= board.node.worldPosition.y - 4) continue;
+            const otherAabb = other.collider?.worldAABB;
+            if (!otherAabb) continue;
+
+            const overlapX = Math.min(ownAabb.xMax, otherAabb.xMax)
+                - Math.max(ownAabb.xMin, otherAabb.xMin);
+            if (overlapX < FREE_HORIZONTAL_SURFACE_MIN_X_OVERLAP) continue;
+
+            const verticalGap = ownAabb.yMin - otherAabb.yMax;
+            if (verticalGap >= -FREE_HORIZONTAL_SURFACE_MAX_PENETRATION
+                && verticalGap <= FREE_HORIZONTAL_SURFACE_SCAN_DISTANCE) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private _onBoardPreSolve(
+        selfCollider: Collider2D,
+        otherCollider: Collider2D,
+        contact: IPhysics2DContact | null
+    ) {
+        if (!contact || !otherCollider) return;
+        const otherBoard = otherCollider.node.getComponent(BoardPiece);
+        if (otherBoard) {
+            this._onBoardSurfacePreSolve(selfCollider, otherCollider, contact);
+            return;
+        }
+        if (otherCollider.group !== GROUP_SUPPORT) return;
+        const defaultFriction = Math.sqrt(
+            Math.max(selfCollider.friction, 0) * Math.max(otherCollider.friction, 0)
+        );
+        const restoreDefaultFriction = () => contact.setFriction(defaultFriction);
+        const board = selfCollider.node.getComponent(BoardPiece);
+        if (!board || !board.rigidBody) {
+            restoreDefaultFriction();
+            return;
+        }
+
+        const state = this._releasedHorizontalSlides.get(board);
         const rb = board.rigidBody;
-        const v = rb.linearVelocity;
-        // If it is already moving/rotating meaningfully, let gravity and pegs
-        // own the motion. The assist only breaks the artificial upright balance.
-        if (Math.abs(rb.angularVelocity) > 0.45 || Math.hypot(v.x, v.y) > 80) return;
-
-        this._applyVerticalToppleKick(board, 0.55);
-    }
-
-    private _horizontalInertiaSign(board: BoardPiece): number {
-        const vx = board.rigidBody?.linearVelocity.x ?? 0;
-        if (Math.abs(vx) > 1.2) {
-            const sign = vx > 0 ? 1 : -1;
-            this._releasedNudgeSigns.set(board, sign);
-            return sign;
+        if (!state || state.completed || this._getBoardSupportCount(board) > 0) {
+            restoreDefaultFriction();
+            return;
         }
-        return this._releasedNudgeSigns.get(board) ?? (board.node.position.x < 0 ? -1 : 1);
+
+        const normalY = Math.abs(contact.getWorldManifold().normal.y);
+        const horizontalSurfaceContact = normalY >= FREE_HORIZONTAL_SLIDE_MIN_CONTACT_NORMAL_Y;
+        const stableOrientation = this._isNearHorizontalFreeWood(board)
+            && Math.abs(rb.angularVelocity) <= FREE_HORIZONTAL_SLIDE_MAX_ANGULAR_SPEED;
+
+        if (state.gliding) {
+            if (horizontalSurfaceContact && stableOrientation) {
+                contact.setFriction(FREE_HORIZONTAL_SLIDE_CONTACT_FRICTION);
+            } else {
+                restoreDefaultFriction();
+            }
+            return;
+        }
+
+        const velocity = rb.linearVelocity;
+        const canStartGliding = state.age >= FREE_HORIZONTAL_SLIDE_MIN_RELEASE_AGE
+            && state.sawMajorFall
+            && horizontalSurfaceContact
+            && stableOrientation
+            && velocity.y < -0.1
+            && Math.abs(velocity.x) >= FREE_HORIZONTAL_SLIDE_MIN_START_SPEED;
+        if (!canStartGliding) {
+            restoreDefaultFriction();
+            return;
+        }
+
+        // No velocity is synthesized here. PRE_SOLVE only prevents the first
+        // static-friction impulse from erasing the body's existing tangent
+        // momentum; Box2D contacts plus the authored linear damping own every
+        // subsequent change in speed and direction.
+        state.gliding = true;
+        state.glidingOnBoardSurface = false;
+        state.quietAge = 0;
+        rb.allowSleep = false;
+        rb.wakeUp();
+        contact.setFriction(FREE_HORIZONTAL_SLIDE_CONTACT_FRICTION);
     }
 
-    private _isNearHorizontalWood(board: BoardPiece): boolean {
-        if (board.shape === 'circle') return false;
-        const angle = board.node.eulerAngles.z;
-        const normalized = ((angle % 180) + 180) % 180;
-        const distanceToHorizontal = Math.min(normalized, 180 - normalized);
-        return distanceToHorizontal <= HORIZONTAL_STALL_ANGLE_DEG;
+    private _onBoardSurfacePreSolve(
+        selfCollider: Collider2D,
+        otherCollider: Collider2D,
+        contact: IPhysics2DContact
+    ) {
+        const selfBoard = selfCollider.node.getComponent(BoardPiece);
+        const otherBoard = otherCollider.node.getComponent(BoardPiece);
+        if (!selfBoard || !otherBoard) {
+            contact.disabledOnce = true;
+            return;
+        }
+
+        const selfIsUpper = selfBoard.node.worldPosition.y >= otherBoard.node.worldPosition.y;
+        const upperBoard = selfIsUpper ? selfBoard : otherBoard;
+        const upperCollider = selfIsUpper ? selfCollider : otherCollider;
+        const lowerBoard = selfIsUpper ? otherBoard : selfBoard;
+        const state = this._releasedHorizontalSlides.get(upperBoard);
+        const upperBody = upperBoard.rigidBody;
+        const normalY = Math.abs(contact.getWorldManifold().normal.y);
+
+        const validHorizontalLanding = !!state
+            && !!upperBody
+            && state.surfaceCollisionsEnabled
+            && upperCollider.group === GROUP_BOARD_FREE_SURFACE
+            && this._getBoardSupportCount(upperBoard) === 0
+            && upperBoard.node.worldPosition.y > lowerBoard.node.worldPosition.y + 4
+            && normalY >= FREE_HORIZONTAL_SLIDE_MIN_CONTACT_NORMAL_Y
+            && this._isNearHorizontalFreeWood(upperBoard)
+            && Math.abs(upperBody.angularVelocity) <= FREE_HORIZONTAL_SLIDE_MAX_ANGULAR_SPEED
+            && this._isStableHorizontalBoardSurface(lowerBoard);
+
+        if (!validHorizontalLanding || !state || !upperBody) {
+            // This preserves the old layered-board behavior for authored
+            // crossings, side hits, rotating strips, and pinned structures.
+            contact.disabledOnce = true;
+            return;
+        }
+
+        const defaultFriction = Math.sqrt(
+            Math.max(selfCollider.friction, 0) * Math.max(otherCollider.friction, 0)
+        );
+        contact.disabledOnce = false;
+        if (state.completed && state.glidingOnBoardSurface) {
+            contact.setFriction(defaultFriction);
+            return;
+        }
+
+        if (state.gliding) {
+            state.glidingOnBoardSurface = true;
+            contact.setFriction(FREE_HORIZONTAL_SLIDE_CONTACT_FRICTION);
+            return;
+        }
+
+        const velocity = upperBody.linearVelocity;
+        const canStartGliding = state.age >= FREE_HORIZONTAL_SLIDE_MIN_RELEASE_AGE
+            && state.sawMajorFall
+            && velocity.y < -0.1
+            && Math.abs(velocity.x) >= FREE_HORIZONTAL_SLIDE_MIN_START_SPEED;
+        if (!canStartGliding) {
+            contact.disabledOnce = true;
+            return;
+        }
+
+        // The contact solver owns the impact and normal support. We only select
+        // a smooth native friction coefficient, preserving the incoming tangent
+        // velocity without assigning velocity, force, impulse, or node motion.
+        state.gliding = true;
+        state.glidingOnBoardSurface = true;
+        state.quietAge = 0;
+        upperBody.allowSleep = false;
+        upperBody.wakeUp();
+        contact.setFriction(FREE_HORIZONTAL_SLIDE_CONTACT_FRICTION);
     }
 
-    private _isNearVerticalWood(board: BoardPiece): boolean {
+    private _isNearHorizontalFreeWood(board: BoardPiece): boolean {
         if (board.shape === 'circle') return false;
-        const angle = board.node.eulerAngles.z;
+        const normalized = ((board.worldAngleDegrees() % 180) + 180) % 180;
+        return Math.min(normalized, 180 - normalized) <= FREE_HORIZONTAL_SLIDE_ANGLE_DEG;
+    }
+
+    private _isStableHorizontalBoardSurface(board: BoardPiece): boolean {
+        const rb = board.rigidBody;
+        return board.shape !== 'circle'
+            && !!rb
+            && !!board.collider?.enabled
+            && this._isNearHorizontalFreeWood(board)
+            && Math.abs(rb.angularVelocity) <= FREE_HORIZONTAL_SLIDE_MAX_ANGULAR_SPEED
+            && Math.hypot(rb.linearVelocity.x, rb.linearVelocity.y)
+                <= FREE_HORIZONTAL_SURFACE_MAX_SUPPORT_SPEED;
+    }
+
+    private _deferSupportActivationIfOverlapping(anchor: AnchorPoint, minDelay: number = 0) {
+        if (!anchor.hasBolt()) {
+            this._pendingSupportActivations.delete(anchor);
+            return;
+        }
+        if (minDelay > 0 || this._supportWouldStartOverlappingBoard(anchor)) {
+            this._setSupportColliderEnabled(anchor, false);
+            this._pendingSupportActivations.set(anchor, -Math.max(minDelay, 0));
+            return;
+        }
+        this._pendingSupportActivations.delete(anchor);
+        this._setSupportColliderEnabled(anchor, true);
+    }
+
+    private _resolvePendingSupportActivations(dt: number) {
+        if (this._pendingSupportActivations.size === 0) return;
+        const step = dt > 0 && dt < 0.1 ? dt : 1 / 60;
+        for (const anchor of Array.from(this._pendingSupportActivations.keys())) {
+            if (!anchor || !anchor.node || !anchor.node.isValid || !anchor.hasBolt()) {
+                this._pendingSupportActivations.delete(anchor);
+                continue;
+            }
+
+            const age = (this._pendingSupportActivations.get(anchor) ?? 0) + step;
+
+            // Never introduce the solid support in the same frame as the joint
+            // bookkeeping.
+            const overlapping = this._supportWouldStartOverlappingBoard(anchor);
+            if (age < 0) {
+                this._pendingSupportActivations.set(anchor, age);
+                this._setSupportColliderEnabled(anchor, false);
+                continue;
+            }
+
+            // Hard 8 has several closely layered moving strips. Even after a
+            // target was visibly clear at click time, an unrelated free strip
+            // can enter the socket during the insertion grace. Enabling a peg
+            // inside that strip produces a large Box2D separation impulse — the
+            // observed one-frame "pop". Keep the occupied peg non-solid until
+            // the unrelated strip clears; boards reattached to this anchor are
+            // intentionally excluded by _supportWouldStartOverlappingBoard().
+            if (overlapping && this._isLevel8ReferenceStyle()) {
+                this._pendingSupportActivations.set(anchor, 0);
+                this._setSupportColliderEnabled(anchor, false);
+                continue;
+            }
+
+            this._pendingSupportActivations.delete(anchor);
+            if (overlapping) this._wakeBoardsOverlappingSupport(anchor);
+            this._setSupportColliderEnabled(anchor, true);
+        }
+    }
+
+    private _supportWouldStartOverlappingBoard(anchor: AnchorPoint): boolean {
+        const aw = anchor.node.worldPosition;
+        for (const board of this._boards) {
+            if (!board.isValid) continue;
+            if (this._isBoardAttachedToAnchor(board, anchor)) continue;
+            if (board.overlapsSolidCircle(
+                aw.x,
+                aw.y,
+                SUPPORT_ACTIVATION_OVERLAP_RADIUS,
+                0
+            )) return true;
+        }
+        return false;
+    }
+
+    private _wakeBoardsOverlappingSupport(anchor: AnchorPoint) {
+        const aw = anchor.node.worldPosition;
+        for (const board of this._boards) {
+            if (!board.isValid || this._isBoardAttachedToAnchor(board, anchor)) continue;
+            if (!board.overlapsSolidCircle(
+                aw.x,
+                aw.y,
+                SUPPORT_ACTIVATION_OVERLAP_RADIUS,
+                0
+            )) continue;
+            board.rigidBody?.wakeUp();
+        }
+    }
+
+    private _setSupportColliderEnabled(anchor: AnchorPoint, enabled: boolean) {
+        const collider = anchor.supportCollider;
+        if (!collider || !collider.node || !collider.node.isValid) return;
+        if (collider.enabled === enabled) return;
+        collider.enabled = enabled;
+        collider.apply();
+    }
+
+    private _updateInsertionQuietAge(dt: number) {
+        const step = dt > 0 && dt < 0.25 ? dt : 1 / 60;
+        if (this._hasInsertionBlockingMotion()) {
+            this._insertionQuietAge = 0;
+            return;
+        }
+        this._insertionQuietAge = Math.min(
+            INSERTION_SETTLE_REQUIRED_TIME,
+            this._insertionQuietAge + step
+        );
+    }
+
+    private _hasInsertionBlockingMotion(): boolean {
+        for (const board of this._boards) {
+            const rb = board.rigidBody;
+            if (!board.isValid || !rb) continue;
+            const v = rb.linearVelocity;
+            if (Math.hypot(v.x, v.y) > INSERTION_SETTLE_MAX_LINEAR_SPEED) return true;
+            if (Math.abs(rb.angularVelocity) > INSERTION_SETTLE_MAX_ANGULAR_SPEED) return true;
+        }
+        return false;
+    }
+
+    private _isInsertionPhysicsSettled(): boolean {
+        return this._insertionQuietAge >= INSERTION_SETTLE_REQUIRED_TIME
+            && !this._hasInsertionBlockingMotion();
+    }
+
+    private _isInsertionPhysicsSettledAt(anchor: AnchorPoint): boolean {
+        if (this._isInsertionPhysicsSettled()) return true;
+
+        // A swinging board elsewhere in the level cannot affect insertion at
+        // this socket. Only defer while a moving body is inside the target
+        // screw's physical activation footprint; the existing delayed support
+        // activation still guards against a collider starting in overlap.
+        const aw = anchor.node.worldPosition;
+        for (const board of this._boards) {
+            const rb = board.rigidBody;
+            if (!board.isValid || !rb) continue;
+            const v = rb.linearVelocity;
+            const moving = Math.hypot(v.x, v.y) > INSERTION_SETTLE_MAX_LINEAR_SPEED
+                || Math.abs(rb.angularVelocity) > INSERTION_SETTLE_MAX_ANGULAR_SPEED;
+            if (!moving) continue;
+            if (board.overlapsSolidCircle(
+                aw.x,
+                aw.y,
+                SUPPORT_ACTIVATION_OVERLAP_RADIUS,
+                0
+            )) return false;
+        }
+        return true;
+    }
+
+    private _isNearAnchoredVerticalPivotWood(board: BoardPiece): boolean {
+        if (board.shape === 'circle') return false;
+        const angle = board.worldAngleDegrees();
         const normalized = ((angle % 180) + 180) % 180;
-        return Math.abs(normalized - 90) <= VERTICAL_FALL_ANGLE_DEG;
+        return Math.abs(normalized - 90) <= VERTICAL_ANCHORED_PIVOT_ANGLE_DEG;
     }
 
     private _hasSingleLowerSupport(board: BoardPiece): boolean {
+        return this._singleLowerSupportPivot(board) !== null;
+    }
+
+    private _hasSingleUpperHangingSupport(board: BoardPiece): boolean {
+        const support = this._singleSupportGeometry(board);
+        if (!support) return false;
+
+        const topFreeGap = Math.abs(support.topEndLocal.x - support.supportLocal.x);
+        if (topFreeGap > VERTICAL_ANCHORED_TOP_FREE_GAP) return false;
+
+        const boardWorld = board.node.worldPosition;
+        return support.supportWorld.y >= boardWorld.y + 2;
+    }
+
+    private _settleUpperHangingVerticalPiece(board: BoardPiece) {
+        const rb = board.rigidBody;
+        if (!rb) return;
+        // Removing the lower screw from an already-vertical plank whose top end
+        // remains pinned should leave it hanging at a stable gravity equilibrium.
+        // Preserve real contacts, but clear the residual velocity injected by
+        // joint destruction so the free lower end does not visibly wobble.
+        rb.linearVelocity = new Vec2(0, 0);
+        rb.angularVelocity = 0;
+        rb.sleep();
+    }
+
+    private _singleSupportGeometry(board: BoardPiece): {
+        support: AnchorPoint;
+        supportLocal: Vec2;
+        supportWorld: Vec2;
+        topEndLocal: Vec2;
+        topEndWorld: Vec2;
+    } | null {
         const supports = this._getBoardSupportAnchors(board);
-        if (supports.length !== 1) return false;
-        // Cocos Y grows upward. Only a single lower pivot needs a tiny nudge to
-        // avoid the artificial perfectly-upright zero-torque state. Never
-        // auto-detach multiple remaining screws: those are still real supports.
-        return supports[0].node.position.y < board.node.position.y - 2;
+        if (supports.length !== 1) return null;
+
+        const support = supports[0];
+        const supportWorld3 = support.node.worldPosition;
+        const supportWorld = new Vec2(supportWorld3.x, supportWorld3.y);
+        const supportLocal = this._closestHoleLocal(board, supportWorld.x, supportWorld.y);
+
+        const halfLength = board.collisionWidth * 0.5;
+        const endALocal = new Vec2(-halfLength, supportLocal.y);
+        const endBLocal = new Vec2(halfLength, supportLocal.y);
+        const endAWorld = this._boardLocalToWorld(board, endALocal);
+        const endBWorld = this._boardLocalToWorld(board, endBLocal);
+        const topEndLocal = endAWorld.y >= endBWorld.y ? endALocal : endBLocal;
+        const topEndWorld = endAWorld.y >= endBWorld.y ? endAWorld : endBWorld;
+
+        return { support, supportLocal, supportWorld, topEndLocal, topEndWorld };
+    }
+
+    private _singleLowerSupportPivot(board: BoardPiece): {
+        support: AnchorPoint;
+        supportLocal: Vec2;
+        supportWorld: Vec2;
+        freeEndLocal: Vec2;
+        freeEndWorld: Vec2;
+    } | null {
+        const support = this._singleSupportGeometry(board);
+        if (!support) return null;
+
+        // If the only remaining screw is at/near the top end, it is a hanging
+        // support and should not be forced to fall. If there is a visible free
+        // section above the screw (middle or lower single support), drive it
+        // out of the vertical dead point so gravity/contacts can take over.
+        const topFreeGap = Math.abs(support.topEndLocal.x - support.supportLocal.x);
+        if (topFreeGap < VERTICAL_ANCHORED_TOP_FREE_GAP) return null;
+
+        // Cocos Y grows upward. If the remaining screw is below the top free
+        // end, gravity should make the strip topple around that screw. Compare
+        // against both top end and center so the detection survives small center
+        // shifts caused by contacts.
+        const boardWorld = board.node.worldPosition;
+        const supportBelowFreeEnd = support.supportWorld.y < support.topEndWorld.y - 2;
+        const supportBelowCenter = support.supportWorld.y < boardWorld.y - 2;
+        if (!supportBelowFreeEnd && !supportBelowCenter) return null;
+
+        return {
+            support: support.support,
+            supportLocal: support.supportLocal,
+            supportWorld: support.supportWorld,
+            freeEndLocal: support.topEndLocal,
+            freeEndWorld: support.topEndWorld
+        };
     }
 
     private _applyAnchoredVerticalPivotNudge(board: BoardPiece) {
         const rb = board.rigidBody;
         if (!rb) return;
         rb.wakeUp();
-        rb.applyAngularImpulse(
-            this._toppleSign(board) * VERTICAL_ANCHORED_PIVOT_ANGULAR_IMPULSE,
-            true
-        );
-        this._clampPartiallySupportedVelocity(board);
+        // Preserve any real angular motion left by the removed constraint. Only
+        // choose a side when the body is still at the exact upright dead point.
+        const sign = Math.abs(rb.angularVelocity) > 0.0001
+            ? Math.sign(rb.angularVelocity)
+            : this._anchoredVerticalPivotSign(board);
+        rb.applyAngularImpulse(sign * VERTICAL_ANCHORED_PIVOT_ANGULAR_IMPULSE, true);
+        // The tiny physical impulse alone falls below Box2D's sleep tolerance
+        // for long planks. Give this one exact scenario a one-time minimal start
+        // speed; gravity supplies all subsequent acceleration around the hinge.
+        if (Math.abs(rb.angularVelocity) < VERTICAL_ANCHORED_PIVOT_MIN_START_SPEED) {
+            rb.angularVelocity = sign * VERTICAL_ANCHORED_PIVOT_MIN_START_SPEED;
+        }
     }
 
-    private _applyVerticalToppleKick(board: BoardPiece, scale: number) {
-        const rb = board.rigidBody;
-        if (!rb) return;
-        const sign = this._toppleSign(board);
-        rb.wakeUp();
-        rb.applyLinearImpulseToCenter(new Vec2(
-            sign * VERTICAL_PIVOT_SIDE_IMPULSE * scale,
-            -0.018 * scale
-        ), true);
-        rb.applyAngularImpulse(sign * VERTICAL_PIVOT_ANGULAR_IMPULSE * scale, true);
+    private _anchoredVerticalPivotSign(board: BoardPiece): number {
+        const pivot = this._singleLowerSupportPivot(board);
+        if (!pivot) return board.node.position.x < 0 ? 1 : -1;
 
-        // Ensure the kick is visible but still slow; otherwise Box2D can absorb
-        // the tiny impulse in stacked screw contacts and leave the strip upright.
-        const minAngular = VERTICAL_MIN_TOPPLE_SPEED * scale;
-        if (Math.abs(rb.angularVelocity) < minAngular) {
-            rb.angularVelocity = sign * minAngular;
+        // Choose the physical side of the current lean: if the free/top end is
+        // already left of the lower pivot, continue tipping left; if it is
+        // right, continue tipping right. This matches the reference-level
+        // expectation and avoids an arbitrary screen-side default forcing a
+        // vertical strip to fall the wrong way.
+        const leanDx = pivot.freeEndWorld.x - pivot.supportWorld.x;
+        const outwardSign = board.node.position.x < 0 ? -1 : 1;
+        let desiredXSign = Math.sign(leanDx);
+        // Side posts in the reference levels should fall outward. Tiny or
+        // contact-induced inward lean can otherwise make the assist push the
+        // wrong way and leave the strip upright against pegs.
+        if (Math.abs(board.node.position.x) >= VERTICAL_ANCHORED_OUTWARD_BIAS_X
+            && (Math.abs(leanDx) < VERTICAL_ANCHORED_LEAN_DEADBAND || Math.sign(leanDx) !== outwardSign)) {
+            desiredXSign = outwardSign;
+        } else if (Math.abs(leanDx) < 1.0) {
+            desiredXSign = outwardSign;
         }
-        const v = rb.linearVelocity;
-        const minVx = 2.4 * scale;
-        if (Math.abs(v.x) < minVx) {
-            rb.linearVelocity = new Vec2(sign * minVx, Math.min(v.y, -0.35 * scale));
-        }
+
+        const angleRad = (board.worldAngleDegrees() * Math.PI) / 180;
+        const dxPerPositiveAngular = -Math.sin(angleRad) * pivot.freeEndLocal.x
+            - Math.cos(angleRad) * pivot.freeEndLocal.y;
+        let sign = desiredXSign * Math.sign(dxPerPositiveAngular || 1);
+        if (sign === 0) sign = board.node.position.x < 0 ? 1 : -1;
+        return sign > 0 ? 1 : -1;
+    }
+
+    private _boardLocalToWorld(board: BoardPiece, local: Vec2): Vec2 {
+        return board.localToWorld(local);
     }
 
     private _getBoardSupportAnchors(board: BoardPiece): AnchorPoint[] {
@@ -1341,31 +1972,18 @@ export class LevelController extends Component {
         return anchors;
     }
 
-    private _toppleSign(board: BoardPiece): number {
-        const rb = board.rigidBody;
-        const vx = rb?.linearVelocity.x ?? 0;
-        if (Math.abs(vx) > 0.6) {
-            const sign = vx > 0 ? 1 : -1;
-            this._releasedNudgeSigns.set(board, sign);
-            return sign;
-        }
-        const av = rb?.angularVelocity ?? 0;
-        if (Math.abs(av) > 0.05) {
-            const sign = av > 0 ? 1 : -1;
-            this._releasedNudgeSigns.set(board, sign);
-            return sign;
-        }
-        return this._releasedNudgeSigns.get(board) ?? (board.node.position.x < 0 ? 1 : -1);
-    }
-
     // ──────────────────────────────────────────────────────────────────────
     // Attach / detach
     // ──────────────────────────────────────────────────────────────────────
-    private _attachBoardIfPossible(board: BoardPiece, anchor: AnchorPoint): boolean {
+    private _attachBoardIfPossible(
+        board: BoardPiece,
+        anchor: AnchorPoint,
+        tolerance: number = ANCHOR_ATTACH_HOLE_TOLERANCE,
+    ): boolean {
         if (!board.isValid) return false;
         if (!anchor.hasBolt()) return false;
         const aw = anchor.node.worldPosition;
-        if (!board.hasAlignedHoleAt(aw.x, aw.y)) return false;
+        if (!board.hasAlignedHoleAt(aw.x, aw.y, tolerance)) return false;
         if (this._isBoardAttachedToAnchor(board, anchor)) return false;
         if (!anchor.supportBody || !board.rigidBody) return false;
 
@@ -1398,21 +2016,7 @@ export class LevelController extends Component {
     }
 
     private _closestHoleLocal(board: BoardPiece, wx: number, wy: number): Vec2 {
-        const wp = board.node.worldPosition;
-        const angleRad = (board.node.eulerAngles.z * Math.PI) / 180;
-        const dx = wx - wp.x;
-        const dy = wy - wp.y;
-        const cos = Math.cos(-angleRad);
-        const sin = Math.sin(-angleRad);
-        const lx = dx * cos - dy * sin;
-        const ly = dx * sin + dy * cos;
-        let best: Vec2 = board.holeOffsets[0];
-        let bestDist = Number.MAX_VALUE;
-        for (const h of board.holeOffsets) {
-            const d = (h.x - lx) ** 2 + (h.y - ly) ** 2;
-            if (d < bestDist) { bestDist = d; best = h; }
-        }
-        return best;
+        return board.closestHoleLocalAt(wx, wy) ?? new Vec2(0, 0);
     }
 
     private _attachAllPossibleBoards(anchor: AnchorPoint): BoardPiece[] {
@@ -1483,33 +2087,125 @@ export class LevelController extends Component {
     // ──────────────────────────────────────────────────────────────────────
     private _isAnchorBlocked(anchor: AnchorPoint): boolean {
         const aw = anchor.node.worldPosition;
-        for (const board of this._boards) {
-            if (!board.isValid) continue;
-            if (board.shape === 'circle') {
-                if (board.blocksAnchorCircle(
-                    aw.x,
-                    aw.y,
-                    CIRCLE_PAD_INSERT_BLOCK_RADIUS,
-                    CIRCLE_PAD_INSERT_SOLID_INSET,
-                    CIRCLE_PAD_INSERT_HOLE_TOLERANCE
-                )) return true;
-                continue;
-            }
-            if (board.blocksAnchorCircle(
+        const boardsTopToBottom = this._boardsTopToBottom();
+        const samples = this._anchorInsertionSamples(aw.x, aw.y);
+        const alignedHoleBoards = new Set(boardsTopToBottom.filter((board) =>
+            board.hasAlignedHoleAt(
                 aw.x,
                 aw.y,
-                ANCHOR_INSERT_BLOCK_RADIUS,
-                0,
-                ANCHOR_INSERT_HOLE_TOLERANCE
-            )) return true;
+                ANCHOR_ATTACH_HOLE_TOLERANCE
+            )));
+
+        let outerSolidCount = 0;
+        for (const sample of samples) {
+            const hasSolid = this._hasSolidMaterialAtAnchorSample(
+                boardsTopToBottom,
+                sample.x,
+                sample.y,
+                // A centre-pinned strip can settle with a sub-degree rotation.
+                // Its drilled hole is still within the exact joint-attachment
+                // tolerance, but a few samples on the fixed socket's outer rim
+                // then land on that same strip's painted hole edge. Ignore only
+                // that owning strip on the outer band. Inner material and every
+                // unrelated board/disk still block insertion normally.
+                sample.band === 'outer' ? alignedHoleBoards : undefined
+            );
+            if (!hasSolid) continue;
+            if (sample.band !== 'outer') return true;
+            outerSolidCount++;
         }
-        return false;
+        return outerSolidCount >= ANCHOR_INSERT_OUTER_SOLID_BLOCK_COUNT;
     }
 
     private _refreshAnchorCoverState() {
+        this._anchorCoverRefreshTimer = 0;
         for (const anchor of this._anchors) {
             anchor.setCoveredByBoard(this._isAnchorBlocked(anchor));
         }
+    }
+
+    private _boardsTopToBottom(): BoardPiece[] {
+        return this._boards
+            .filter((board) => board.isValid)
+            .map((board, index) => ({ board, index }))
+            .sort((a, b) => {
+                const byOrder = b.board.renderOrder - a.board.renderOrder;
+                if (byOrder !== 0) return byOrder;
+                return this._boardSiblingIndex(b.board, b.index) - this._boardSiblingIndex(a.board, a.index);
+            })
+            .map(({ board }) => board);
+    }
+
+    private _boardSiblingIndex(board: BoardPiece, fallback: number): number {
+        const parent = board.node?.parent;
+        if (!parent) return fallback;
+        const idx = parent.children.indexOf(board.node);
+        return idx >= 0 ? idx : fallback;
+    }
+
+    private _anchorInsertionSamples(wx: number, wy: number): AnchorInsertionSample[] {
+        const samples: AnchorInsertionSample[] = [{ x: wx, y: wy, weight: 4, band: 'center' }];
+        this._addAnchorInsertionSampleRing(samples, wx, wy, ANCHOR_INSERT_SOCKET_RADIUS * 0.35, 12, 'inner');
+        this._addAnchorInsertionSampleRing(samples, wx, wy, ANCHOR_INSERT_SOCKET_RADIUS * 0.68, 24, 'middle');
+        this._addAnchorInsertionSampleRing(samples, wx, wy, ANCHOR_INSERT_SOCKET_RADIUS, 32, 'outer');
+        return samples;
+    }
+
+    private _addAnchorInsertionSampleRing(
+        samples: AnchorInsertionSample[],
+        wx: number,
+        wy: number,
+        radius: number,
+        count: number,
+        band: AnchorInsertionSampleBand
+    ) {
+        for (let i = 0; i < count; i++) {
+            const angle = (Math.PI * 2 * i) / count;
+            samples.push({
+                x: wx + Math.cos(angle) * radius,
+                y: wy + Math.sin(angle) * radius,
+                weight: 1,
+                band
+            });
+        }
+    }
+
+    private _topVisibleMaterialAtAnchorSample(
+        boardsTopToBottom: BoardPiece[],
+        sampleWx: number,
+        sampleWy: number
+    ): BoardVisualMaterial {
+        for (const board of boardsTopToBottom) {
+            const material = board.visualMaterialAtAnchorSample(
+                sampleWx,
+                sampleWy,
+                board.shape === 'circle' ? CIRCLE_PAD_INSERT_SOLID_INSET : WOOD_INSERT_SOLID_INSET,
+                ANCHOR_INSERT_VISUAL_HOLE_RADIUS
+            );
+            if (material !== 'empty') return material;
+        }
+        return 'empty';
+    }
+
+    private _hasSolidMaterialAtAnchorSample(
+        boardsTopToBottom: BoardPiece[],
+        sampleWx: number,
+        sampleWy: number,
+        ignoredSolidBoards?: ReadonlySet<BoardPiece>
+    ): boolean {
+        // A painted hole only cuts through the board that owns it. It must not
+        // hide solid wood on another layer from the insertion test: the screw's
+        // physical shaft still has to pass through every overlapping piece.
+        for (const board of boardsTopToBottom) {
+            const material = board.visualMaterialAtAnchorSample(
+                sampleWx,
+                sampleWy,
+                board.shape === 'circle' ? CIRCLE_PAD_INSERT_SOLID_INSET : WOOD_INSERT_SOLID_INSET,
+                ANCHOR_INSERT_VISUAL_HOLE_RADIUS
+            );
+            if (material === 'solid' && !ignoredSolidBoards?.has(board)) return true;
+        }
+        return false;
     }
 
     private _checkBoardsOutOfBounds() {
@@ -1614,7 +2310,7 @@ export class LevelController extends Component {
     }
 
     private _onKeyDown(event: EventKeyboard) {
-        // Temporary development shortcuts: press 4/5/6 to jump straight to the
+        // Temporary development shortcuts: press 4/5/6/7/8 to jump straight to the
         // matching reference recreation levels. Safe to delete with this method,
         // the TEMP_JUMP_LEVEL_* constants, and the input on/off lines.
         if (event.keyCode === KeyCode.DIGIT_4 || event.keyCode === KeyCode.NUM_4) {
@@ -1627,6 +2323,15 @@ export class LevelController extends Component {
         }
         if (event.keyCode === KeyCode.DIGIT_6 || event.keyCode === KeyCode.NUM_6) {
             this._jumpToLevelByTitle(TEMP_JUMP_LEVEL_6_TITLE);
+            return;
+        }
+        if (event.keyCode === KeyCode.DIGIT_7 || event.keyCode === KeyCode.NUM_7) {
+            this._jumpToLevelByTitle(TEMP_JUMP_LEVEL_7_TITLE);
+            return;
+        }
+        if (event.keyCode === KeyCode.DIGIT_8 || event.keyCode === KeyCode.NUM_8) {
+            this._jumpToLevelByTitle(TEMP_JUMP_LEVEL_8_TITLE);
+            return;
         }
     }
 
@@ -1645,6 +2350,7 @@ export class LevelController extends Component {
     // ──────────────────────────────────────────────────────────────────────
     private _inspectorProvider: InspectorProvider = {
         snapshot: () => {
+            const insertionSettled = this._isInsertionPhysicsSettled();
             const anchors = this._anchors.map(a => {
                 const wp = a.node.worldPosition;
                 const { x, y } = c2g(wp.x, wp.y);
@@ -1655,7 +2361,7 @@ export class LevelController extends Component {
                     x, y,
                     hasBolt,
                     coveredByBoard,
-                    insertable: !hasBolt && !coveredByBoard,
+                    insertable: insertionSettled && !hasBolt && !coveredByBoard,
                 };
             });
             const boards = this._boards.map(b => {
@@ -1664,7 +2370,7 @@ export class LevelController extends Component {
                 return {
                     id: b.boardId,
                     x, y,
-                    angleDeg: c2gAngle(b.node.eulerAngles.z),
+                    angleDeg: c2gAngle(b.worldAngleDegrees()),
                     holes: b.holeOffsets.length,
                     exited: !b.isValid,
                 };

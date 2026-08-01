@@ -19,15 +19,17 @@ import {
 } from 'cc';
 import { LevelController } from './LevelController';
 import { TruckGameController } from './TruckGameController';
+import { TruckEscape2Controller } from './TruckEscape2Controller';
 import { HomePage } from './HomePage';
 import { VIEWPORT_WIDTH, VIEWPORT_HEIGHT } from '../data/LevelData';
 import { GameInspector } from './GameInspector';
 import { BoltDifficulty } from '../data/LevelDefinitions';
+import type { TruckEscape2Difficulty } from '../data/TruckEscape2Data';
 
 const { ccclass } = _decorator;
 
 /** 当前展示的子游戏 / 主菜单 */
-type View = 'home' | 'difficulty' | 'bolt' | 'truck';
+type View = 'home' | 'difficulty' | 'bolt' | 'truck' | 'truck2-difficulty' | 'truck2';
 
 /**
  * 入口组件：负责挂载主菜单与各子游戏控制器，并在它们之间路由。
@@ -105,6 +107,7 @@ export class GameMain extends Component {
     private _onSelectGame(id: string) {
         if (id === 'bolt') this._showBoltDifficultySelect();
         else if (id === 'truck') this._showTruckGame();
+        else if (id === 'truck2') this._showTruckEscape2DifficultySelect();
     }
 
     private _showBoltDifficultySelect() {
@@ -326,6 +329,106 @@ export class GameMain extends Component {
         this._viewRoot = view;
         this._currentView = 'truck';
         GameInspector.instance.setView('truck');
+    }
+
+    /** 《卡车出库 2》独立难度入口，不复用旧版卡车的控制器、关卡或资源。 */
+    private _showTruckEscape2DifficultySelect() {
+        this._disposeCurrentView();
+        const view = new Node('TruckEscape2DifficultyView');
+        view.layer = this.node.layer;
+        view.parent = this.node;
+        view.addComponent(UITransform).setContentSize(VIEWPORT_WIDTH, VIEWPORT_HEIGHT);
+        view.setPosition(0, 0, 0);
+
+        const bg = new Node('TruckEscape2DifficultyBackground');
+        bg.layer = view.layer;
+        bg.parent = view;
+        bg.addComponent(UITransform).setContentSize(VIEWPORT_WIDTH, VIEWPORT_HEIGHT);
+        const bgGfx = bg.addComponent(Graphics);
+        bgGfx.fillColor = new Color(31, 47, 37, 255);
+        bgGfx.rect(-VIEWPORT_WIDTH / 2, -VIEWPORT_HEIGHT / 2, VIEWPORT_WIDTH, VIEWPORT_HEIGHT);
+        bgGfx.fill();
+
+        const titleNode = new Node('Title');
+        titleNode.layer = view.layer;
+        titleNode.parent = view;
+        titleNode.addComponent(UITransform).setContentSize(VIEWPORT_WIDTH, 70);
+        titleNode.setPosition(0, VIEWPORT_HEIGHT / 2 - 110, 0);
+        const title = titleNode.addComponent(Label);
+        title.string = '卡车出库 2';
+        title.fontSize = 44;
+        title.lineHeight = 52;
+        title.isBold = true;
+        title.color = new Color(250, 250, 248, 255);
+        title.horizontalAlign = Label.HorizontalAlign.CENTER;
+        title.verticalAlign = Label.VerticalAlign.CENTER;
+
+        const subtitleNode = new Node('Subtitle');
+        subtitleNode.layer = view.layer;
+        subtitleNode.parent = view;
+        subtitleNode.addComponent(UITransform).setContentSize(VIEWPORT_WIDTH, 38);
+        subtitleNode.setPosition(0, VIEWPORT_HEIGHT / 2 - 160, 0);
+        const subtitle = subtitleNode.addComponent(Label);
+        subtitle.string = '滑动车辆 · 清理出口通道';
+        subtitle.fontSize = 20;
+        subtitle.lineHeight = 26;
+        subtitle.color = new Color(211, 218, 211, 255);
+        subtitle.horizontalAlign = Label.HorizontalAlign.CENTER;
+        subtitle.verticalAlign = Label.VerticalAlign.CENTER;
+
+        this._buildDifficultyCard(
+            view,
+            '简单',
+            '截图复刻关卡 · 棋盘尺寸随关卡变化',
+            new Color(207, 118, 153, 255),
+            165,
+            () => this._showTruckEscape2Game('easy'),
+        );
+        this._buildDifficultyCard(
+            view,
+            '中等',
+            '全新 10 关 · 5×5 至 7×7 可变棋盘',
+            new Color(173, 139, 205, 255),
+            25,
+            () => this._showTruckEscape2Game('medium'),
+        );
+        this._buildDifficultyCard(
+            view,
+            '困难',
+            '全新 10 关 · 7×7 与 7×8 高难棋盘',
+            new Color(255, 184, 34, 255),
+            -115,
+            () => this._showTruckEscape2Game('hard'),
+        );
+
+        const back = this._buildSmallButton(
+            view,
+            '返回',
+            -VIEWPORT_WIDTH / 2 + 75,
+            -VIEWPORT_HEIGHT / 2 + 52,
+            110,
+            42,
+        );
+        back.on(Button.EventType.CLICK, () => this._showHome(), this);
+
+        this._viewRoot = view;
+        this._currentView = 'truck2-difficulty';
+        GameInspector.instance.setView('truck2-difficulty');
+    }
+
+    private _showTruckEscape2Game(difficulty: TruckEscape2Difficulty) {
+        this._disposeCurrentView();
+        const view = new Node('TruckEscape2GameView');
+        view.layer = this.node.layer;
+        view.parent = this.node;
+        view.addComponent(UITransform).setContentSize(VIEWPORT_WIDTH, VIEWPORT_HEIGHT);
+        view.setPosition(0, 0, 0);
+        const controller = view.addComponent(TruckEscape2Controller);
+        controller.setDifficulty(difficulty);
+        controller.onRequestExit = () => this._showTruckEscape2DifficultySelect();
+        this._viewRoot = view;
+        this._currentView = 'truck2';
+        GameInspector.instance.setView('truck2');
     }
 
     /** 在 BoltGame 视图右下角加一个 “主菜单” 按钮（不修改 LevelController） */

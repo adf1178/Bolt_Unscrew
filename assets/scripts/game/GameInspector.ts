@@ -34,7 +34,7 @@ export interface InspectorProvider {
     physicsStats?(): PhysicsStats;
 }
 
-export type ViewName = 'home' | 'difficulty' | 'bolt' | 'truck';
+export type ViewName = 'home' | 'difficulty' | 'bolt' | 'truck' | 'truck2-difficulty' | 'truck2';
 
 export interface InspectorState {
     step: number;

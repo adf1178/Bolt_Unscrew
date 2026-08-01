@@ -36,6 +36,12 @@ export const GAME_ENTRIES: GameEntry[] = [
         description: '看准方向 · 一路开走',
         accent: new Color(220, 110, 90, 255),
     },
+    {
+        id: 'truck2',
+        name: '卡车出库 2',
+        description: '滑动车辆 · 为红车清理出口',
+        accent: new Color(207, 118, 153, 255),
+    },
 ];
 
 /**
