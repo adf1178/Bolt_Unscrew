@@ -25,11 +25,21 @@ import { VIEWPORT_WIDTH, VIEWPORT_HEIGHT } from '../data/LevelData';
 import { GameInspector } from './GameInspector';
 import { BoltDifficulty } from '../data/LevelDefinitions';
 import type { TruckEscape2Difficulty } from '../data/TruckEscape2Data';
+import { NutsBoltsController } from '../nuts_bolts/NutsBoltsController';
+import type { NutsBoltsDifficulty } from '../nuts_bolts/NutsBoltsLevelData';
 
 const { ccclass } = _decorator;
 
 /** 当前展示的子游戏 / 主菜单 */
-type View = 'home' | 'difficulty' | 'bolt' | 'truck' | 'truck2-difficulty' | 'truck2';
+type View =
+    | 'home'
+    | 'difficulty'
+    | 'bolt'
+    | 'truck'
+    | 'truck2-difficulty'
+    | 'truck2'
+    | 'nuts-bolts-difficulty'
+    | 'nuts-bolts';
 
 /**
  * 入口组件：负责挂载主菜单与各子游戏控制器，并在它们之间路由。
@@ -108,6 +118,7 @@ export class GameMain extends Component {
         if (id === 'bolt') this._showBoltDifficultySelect();
         else if (id === 'truck') this._showTruckGame();
         else if (id === 'truck2') this._showTruckEscape2DifficultySelect();
+        else if (id === 'nuts-bolts') this._showNutsBoltsDifficultySelect();
     }
 
     private _showBoltDifficultySelect() {
@@ -429,6 +440,108 @@ export class GameMain extends Component {
         this._viewRoot = view;
         this._currentView = 'truck2';
         GameInspector.instance.setView('truck2');
+    }
+
+    /** 《螺帽与螺栓》独立五档难度入口，对应 13 张参考关卡截图。 */
+    private _showNutsBoltsDifficultySelect() {
+        this._disposeCurrentView();
+        const viewRoot = new Node('NutsBoltsDifficultyView');
+        viewRoot.layer = this.node.layer;
+        viewRoot.parent = this.node;
+        viewRoot.addComponent(UITransform).setContentSize(VIEWPORT_WIDTH, VIEWPORT_HEIGHT);
+        viewRoot.setPosition(0, 0, 0);
+
+        const bg = new Node('Background');
+        bg.layer = viewRoot.layer;
+        bg.parent = viewRoot;
+        bg.addComponent(UITransform).setContentSize(VIEWPORT_WIDTH, VIEWPORT_HEIGHT);
+        const bgGfx = bg.addComponent(Graphics);
+        bgGfx.fillColor = new Color(38, 22, 58, 255);
+        bgGfx.rect(-VIEWPORT_WIDTH / 2, -VIEWPORT_HEIGHT / 2, VIEWPORT_WIDTH, VIEWPORT_HEIGHT);
+        bgGfx.fill();
+        bgGfx.fillColor = new Color(91, 57, 118, 65);
+        bgGfx.circle(-170, 320, 250);
+        bgGfx.fill();
+        bgGfx.fillColor = new Color(13, 8, 26, 45);
+        bgGfx.circle(210, -350, 300);
+        bgGfx.fill();
+
+        const titleNode = new Node('Title');
+        titleNode.layer = viewRoot.layer;
+        titleNode.parent = viewRoot;
+        titleNode.addComponent(UITransform).setContentSize(VIEWPORT_WIDTH, 70);
+        titleNode.setPosition(0, VIEWPORT_HEIGHT / 2 - 92, 0);
+        const title = titleNode.addComponent(Label);
+        title.string = '螺帽与螺栓';
+        title.fontSize = 45;
+        title.lineHeight = 54;
+        title.isBold = true;
+        title.color = new Color(255, 250, 255, 255);
+        title.horizontalAlign = Label.HorizontalAlign.CENTER;
+        title.verticalAlign = Label.VerticalAlign.CENTER;
+
+        const subtitleNode = new Node('Subtitle');
+        subtitleNode.layer = viewRoot.layer;
+        subtitleNode.parent = viewRoot;
+        subtitleNode.addComponent(UITransform).setContentSize(VIEWPORT_WIDTH, 36);
+        subtitleNode.setPosition(0, VIEWPORT_HEIGHT / 2 - 145, 0);
+        const subtitle = subtitleNode.addComponent(Label);
+        subtitle.string = '选择难度 · 13 个截图复刻关卡';
+        subtitle.fontSize = 19;
+        subtitle.lineHeight = 24;
+        subtitle.color = new Color(218, 204, 226, 255);
+        subtitle.horizontalAlign = Label.HorizontalAlign.CENTER;
+        subtitle.verticalAlign = Label.VerticalAlign.CENTER;
+
+        this._buildDifficultyCard(
+            viewRoot, '简单', '基础容量与两色配对', new Color(94, 174, 107, 255), 220,
+            () => this._showNutsBoltsGame('easy'),
+        );
+        this._buildDifficultyCard(
+            viewRoot, '中等', '更多颜色与五层螺栓', new Color(73, 164, 213, 255), 95,
+            () => this._showNutsBoltsGame('medium'),
+        );
+        this._buildDifficultyCard(
+            viewRoot, '困难', '高容量密集排列', new Color(222, 121, 63, 255), -30,
+            () => this._showNutsBoltsGame('hard'),
+        );
+        this._buildDifficultyCard(
+            viewRoot, '超难', '最多十五种颜色挑战', new Color(151, 77, 183, 255), -155,
+            () => this._showNutsBoltsGame('extreme'),
+        );
+        this._buildDifficultyCard(
+            viewRoot, '极难', '九色八层终极挑战', new Color(190, 57, 91, 255), -280,
+            () => this._showNutsBoltsGame('nightmare'),
+        );
+
+        const back = this._buildSmallButton(
+            viewRoot,
+            '返回',
+            -VIEWPORT_WIDTH / 2 + 75,
+            -VIEWPORT_HEIGHT / 2 + 42,
+            110,
+            42,
+        );
+        back.on(Button.EventType.CLICK, () => this._showHome(), this);
+
+        this._viewRoot = viewRoot;
+        this._currentView = 'nuts-bolts-difficulty';
+        GameInspector.instance.setView('nuts-bolts-difficulty');
+    }
+
+    private _showNutsBoltsGame(difficulty: NutsBoltsDifficulty) {
+        this._disposeCurrentView();
+        const viewRoot = new Node('NutsBoltsGameView');
+        viewRoot.layer = this.node.layer;
+        viewRoot.parent = this.node;
+        viewRoot.addComponent(UITransform).setContentSize(VIEWPORT_WIDTH, VIEWPORT_HEIGHT);
+        viewRoot.setPosition(0, 0, 0);
+        const controller = viewRoot.addComponent(NutsBoltsController);
+        controller.setDifficulty(difficulty);
+        controller.onRequestExit = () => this._showNutsBoltsDifficultySelect();
+        this._viewRoot = viewRoot;
+        this._currentView = 'nuts-bolts';
+        GameInspector.instance.setView('nuts-bolts');
     }
 
     /** 在 BoltGame 视图右下角加一个 “主菜单” 按钮（不修改 LevelController） */

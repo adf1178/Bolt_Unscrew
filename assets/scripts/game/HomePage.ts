@@ -42,6 +42,12 @@ export const GAME_ENTRIES: GameEntry[] = [
         description: '滑动车辆 · 为红车清理出口',
         accent: new Color(207, 118, 153, 255),
     },
+    {
+        id: 'nuts-bolts',
+        name: '螺帽与螺栓',
+        description: '整理彩色螺帽 · 逐层配对',
+        accent: new Color(145, 87, 187, 255),
+    },
 ];
 
 /**
